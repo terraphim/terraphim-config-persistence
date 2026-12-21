@@ -1,0 +1,4 @@
+[registry]
+global-credential-providers = ["cargo:token"]
+
+# terraphim-core is consumed from the Terraphim org registry (public-read).
