@@ -1,6 +1,18 @@
+//! Conversation storage.
+//!
+//! From 3.0.0 (ADR-3756 revision 2) every conversation is two records: the
+//! body at `conversations/<id>.json` and its summary at
+//! `conversation-summaries/<id>.json`. There is no shared index document, so
+//! no read-modify-write and no lost update: listing reads the summaries.
+//! A save writes the body, then the summary; a delete removes the summary,
+//! then the body. A crash between the two leaves a body without a summary
+//! (not listed until the next save) or a summary without a body, which
+//! listing skips and removes.
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use terraphim_types::{Conversation, ConversationId, ConversationSummary};
 
 use crate::{DeviceStorage, Error, Result};
@@ -27,7 +39,9 @@ pub trait ConversationPersistence: Send + Sync {
     async fn list_summaries(&self) -> Result<Vec<ConversationSummary>>;
 }
 
-/// Index structure for fast conversation lookups
+/// The index document 1.x and the 3.0 development line kept at `conversations/index.json`.
+/// It is no longer stored or read (listing reads the per-conversation
+/// summaries); the type stays for code that builds one in memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationIndex {
     /// Version of the index format
@@ -78,204 +92,167 @@ impl Default for ConversationIndex {
     }
 }
 
-/// OpenDAL-based conversation persistence implementation
-pub struct OpenDALConversationPersistence {
-    /// Cached index for fast lookups
-    index_cache: tokio::sync::RwLock<Option<ConversationIndex>>,
+/// Key prefix of conversation bodies.
+pub const BODY_PREFIX: &str = "conversations/";
+/// Key prefix of conversation summaries.
+pub const SUMMARY_PREFIX: &str = "conversation-summaries/";
+
+/// Conversation persistence on the configured storage profiles.
+#[derive(Debug, Default)]
+pub struct FileConversationPersistence {
+    storage: Option<Arc<DeviceStorage>>,
 }
 
-impl OpenDALConversationPersistence {
-    /// Create a new instance with an empty in-memory index cache.
+/// The name before 3.0.0, when storage went through opendal.
+#[deprecated(since = "3.0.0", note = "renamed to FileConversationPersistence")]
+pub type OpenDALConversationPersistence = FileConversationPersistence;
+
+impl FileConversationPersistence {
+    /// Persistence on the process-wide [`DeviceStorage::instance`].
     pub fn new() -> Self {
+        Self { storage: None }
+    }
+
+    /// Persistence on the given storage.
+    pub fn with_storage(storage: Arc<DeviceStorage>) -> Self {
         Self {
-            index_cache: tokio::sync::RwLock::new(None),
+            storage: Some(storage),
         }
     }
 
-    /// Get the storage key for a conversation
-    fn conversation_key(id: &ConversationId) -> String {
-        format!("conversations/{}.json", id.as_str())
+    async fn storage(&self) -> Result<&DeviceStorage> {
+        match &self.storage {
+            Some(storage) => Ok(storage),
+            None => DeviceStorage::instance().await,
+        }
     }
 
-    /// Get the storage key for the index
-    fn index_key() -> String {
-        "conversations/index.json".to_string()
+    fn body_key(id: &ConversationId) -> String {
+        format!("{BODY_PREFIX}{}.json", id.as_str())
     }
 
-    /// Load the index from storage
-    async fn load_index(&self) -> Result<ConversationIndex> {
-        // Check cache first
-        {
-            let cache = self.index_cache.read().await;
-            if let Some(ref index) = *cache {
-                return Ok(index.clone());
+    fn summary_key(id: &ConversationId) -> String {
+        format!("{SUMMARY_PREFIX}{}.json", id.as_str())
+    }
+
+    fn id_of_summary_key(key: &str) -> Option<ConversationId> {
+        key.strip_prefix(SUMMARY_PREFIX)
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+            .map(|id| ConversationId::from_string(id.to_string()))
+    }
+
+    /// Whether any profile holds the body of `id`.
+    async fn body_exists(&self, id: &ConversationId) -> Result<bool> {
+        for (_, store, _) in self.storage().await?.profiles() {
+            if store.exists(&Self::body_key(id)).await? {
+                return Ok(true);
             }
         }
+        Ok(false)
+    }
 
-        // Load from storage
-        let storage = DeviceStorage::instance().await?;
-        let key = Self::index_key();
-
-        match storage.fastest_op.read(&key).await {
-            Ok(data) => {
-                let index: ConversationIndex = serde_json::from_slice(&data.to_vec())
-                    .map_err(|e| Error::Serde(e.to_string()))?;
-
-                // Update cache
-                {
-                    let mut cache = self.index_cache.write().await;
-                    *cache = Some(index.clone());
+    /// The summaries in every profile, read in rank order and merged by id
+    /// (the lowest-ranked copy wins), skipping and removing any summary
+    /// whose body no profile holds. A memory profile, empty after a restart,
+    /// therefore never hides what a file profile holds.
+    async fn summaries(&self) -> Result<Vec<ConversationSummary>> {
+        let storage = self.storage().await?;
+        let mut merged: std::collections::BTreeMap<String, ConversationSummary> =
+            std::collections::BTreeMap::new();
+        for (_, store, _) in storage.profiles() {
+            for key in store.list(SUMMARY_PREFIX).await? {
+                let Some(id) = Self::id_of_summary_key(&key) else {
+                    continue;
+                };
+                if merged.contains_key(id.as_str()) {
+                    continue;
                 }
-
-                Ok(index)
+                if !self.body_exists(&id).await? {
+                    log::warn!(
+                        "Removing the summary of conversation {} whose body is gone",
+                        id.as_str()
+                    );
+                    for (_, profile, _) in storage.profiles() {
+                        profile.delete(&key).await?;
+                    }
+                    continue;
+                }
+                let bytes = match store.read(&key).await {
+                    Ok(bytes) => bytes,
+                    // Deleted since the listing.
+                    Err(e) if e.is_not_found() => continue,
+                    Err(e) => return Err(e),
+                };
+                let summary: ConversationSummary =
+                    serde_json::from_slice(&bytes).map_err(|e| Error::Serde(e.to_string()))?;
+                merged.insert(id.as_str().to_string(), summary);
             }
-            Err(_) => {
-                // Index doesn't exist yet, create new one
-                let index = ConversationIndex::new();
-                self.save_index(&index).await?;
-                Ok(index)
-            }
         }
-    }
-
-    /// Save the index to storage
-    async fn save_index(&self, index: &ConversationIndex) -> Result<()> {
-        let storage = DeviceStorage::instance().await?;
-        let key = Self::index_key();
-        let json = serde_json::to_string(index).map_err(|e| Error::Serde(e.to_string()))?;
-
-        // Save to all operators
-        for (op, _time) in storage.ops.values() {
-            op.write(&key, json.clone())
-                .await
-                .map_err(|e| Error::OpenDal(Box::new(e)))?;
-        }
-
-        // Update cache
-        {
-            let mut cache = self.index_cache.write().await;
-            *cache = Some(index.clone());
-        }
-
-        Ok(())
-    }
-
-    /// Update the index with a conversation summary
-    async fn update_index(&self, conversation: &Conversation) -> Result<()> {
-        let mut index = self.load_index().await?;
-        let summary = ConversationSummary::from(conversation);
-        index.add(summary);
-        self.save_index(&index).await
-    }
-
-    /// Remove a conversation from the index
-    async fn remove_from_index(&self, id: &ConversationId) -> Result<()> {
-        let mut index = self.load_index().await?;
-        index.remove(id);
-        self.save_index(&index).await
-    }
-}
-
-impl Default for OpenDALConversationPersistence {
-    fn default() -> Self {
-        Self::new()
+        Ok(merged.into_values().collect())
     }
 }
 
 #[async_trait]
-impl ConversationPersistence for OpenDALConversationPersistence {
+impl ConversationPersistence for FileConversationPersistence {
     async fn save(&self, conversation: &Conversation) -> Result<()> {
         log::debug!("Saving conversation: {}", conversation.id.as_str());
-
-        let storage = DeviceStorage::instance().await?;
-        let key = Self::conversation_key(&conversation.id);
-        let json = serde_json::to_string(conversation).map_err(|e| Error::Serde(e.to_string()))?;
-
-        // Save to all operators
-        for (op, _time) in storage.ops.values() {
-            op.write(&key, json.clone())
-                .await
-                .map_err(|e| Error::OpenDal(Box::new(e)))?;
+        let body = serde_json::to_vec(conversation).map_err(|e| Error::Serde(e.to_string()))?;
+        let summary = serde_json::to_vec(&ConversationSummary::from(conversation))
+            .map_err(|e| Error::Serde(e.to_string()))?;
+        let storage = self.storage().await?;
+        for (_, store, _) in storage.profiles() {
+            store
+                .write(&Self::body_key(&conversation.id), body.clone())
+                .await?;
         }
-
-        // Update index
-        self.update_index(conversation).await?;
-
-        log::debug!(
-            "Successfully saved conversation: {}",
-            conversation.id.as_str()
-        );
+        for (_, store, _) in storage.profiles() {
+            store
+                .write(&Self::summary_key(&conversation.id), summary.clone())
+                .await?;
+        }
         Ok(())
     }
 
     async fn load(&self, id: &ConversationId) -> Result<Conversation> {
         log::debug!("Loading conversation: {}", id.as_str());
-
-        let storage = DeviceStorage::instance().await?;
-        let key = Self::conversation_key(id);
-
-        // Load from fastest operator
-        let data = storage
-            .fastest_op
-            .read(&key)
-            .await
-            .map_err(|e| Error::OpenDal(Box::new(e)))?;
-
-        let conversation: Conversation =
-            serde_json::from_slice(&data.to_vec()).map_err(|e| Error::Serde(e.to_string()))?;
-
-        log::debug!("Successfully loaded conversation: {}", id.as_str());
-        Ok(conversation)
+        let key = Self::body_key(id);
+        for (_, store, _) in self.storage().await?.profiles() {
+            match store.read(&key).await {
+                Ok(data) => {
+                    return serde_json::from_slice(&data).map_err(|e| Error::Serde(e.to_string()));
+                }
+                Err(e) if e.is_not_found() => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::NotFound(key))
     }
 
     async fn delete(&self, id: &ConversationId) -> Result<()> {
         log::debug!("Deleting conversation: {}", id.as_str());
-
-        let storage = DeviceStorage::instance().await?;
-        let key = Self::conversation_key(id);
-
-        // Delete from all operators
-        for (op, _time) in storage.ops.values() {
-            // Ignore errors if file doesn't exist
-            let _ = op.delete(&key).await;
+        let storage = self.storage().await?;
+        for (_, store, _) in storage.profiles() {
+            store.delete(&Self::summary_key(id)).await?;
         }
-
-        // Remove from index
-        self.remove_from_index(id).await?;
-
-        log::debug!("Successfully deleted conversation: {}", id.as_str());
+        for (_, store, _) in storage.profiles() {
+            store.delete(&Self::body_key(id)).await?;
+        }
         Ok(())
     }
 
     async fn list_ids(&self) -> Result<Vec<ConversationId>> {
-        log::debug!("Listing conversation IDs");
-
-        let index = self.load_index().await?;
-        let ids = index
-            .conversations
-            .keys()
-            .map(|k| ConversationId::from_string(k.clone()))
-            .collect();
-
-        log::debug!("Found {} conversations", index.conversations.len());
-        Ok(ids)
+        Ok(self.summaries().await?.into_iter().map(|s| s.id).collect())
     }
 
     async fn exists(&self, id: &ConversationId) -> Result<bool> {
-        let index = self.load_index().await?;
-        Ok(index.get(id).is_some())
+        self.body_exists(id).await
     }
 
     async fn list_summaries(&self) -> Result<Vec<ConversationSummary>> {
-        log::debug!("Listing conversation summaries");
-
-        let index = self.load_index().await?;
-        let mut summaries = index.list();
-
-        // Sort by updated_at descending (most recent first)
+        let mut summaries = self.summaries().await?;
+        // Most recent first.
         summaries.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-
-        log::debug!("Found {} conversation summaries", summaries.len());
         Ok(summaries)
     }
 }
@@ -286,41 +263,26 @@ mod tests {
     use serial_test::serial;
     use terraphim_types::{ChatMessage, RoleName};
 
-    #[tokio::test]
-    async fn test_conversation_index() {
+    #[test]
+    fn test_conversation_index() {
         let mut index = ConversationIndex::new();
-        assert_eq!(index.conversations.len(), 0);
-
         let conversation =
             Conversation::new("Test Conversation".to_string(), RoleName::new("Test Role"));
-        let summary = ConversationSummary::from(&conversation);
-
-        index.add(summary.clone());
-        assert_eq!(index.conversations.len(), 1);
+        index.add(ConversationSummary::from(&conversation));
         assert!(index.get(&conversation.id).is_some());
-
         index.remove(&conversation.id);
-        assert_eq!(index.conversations.len(), 0);
         assert!(index.get(&conversation.id).is_none());
     }
 
     #[tokio::test]
     #[serial]
     async fn test_conversation_persistence_save_and_load() {
-        // Initialize memory-only storage for testing
-        let _ = DeviceStorage::init_memory_only().await.unwrap();
-
-        let persistence = OpenDALConversationPersistence::new();
+        DeviceStorage::init_memory_only().await.unwrap();
+        let persistence = FileConversationPersistence::new();
         let mut conversation =
             Conversation::new("Test Conversation".to_string(), RoleName::new("Test Role"));
-
-        // Add a test message
         conversation.add_message(ChatMessage::user("Hello, world!".to_string()));
-
-        // Save
         persistence.save(&conversation).await.unwrap();
-
-        // Load
         let loaded = persistence.load(&conversation.id).await.unwrap();
         assert_eq!(loaded.id, conversation.id);
         assert_eq!(loaded.title, conversation.title);
@@ -328,50 +290,112 @@ mod tests {
         assert_eq!(loaded.messages[0].content, "Hello, world!");
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn test_conversation_persistence_list() {
-        // Initialize memory-only storage for testing
-        let _ = DeviceStorage::init_memory_only().await.unwrap();
-
-        let persistence = OpenDALConversationPersistence::new();
-
-        // Clean up any existing conversations first
-        let existing = persistence.list_ids().await.unwrap();
-        for id in existing {
-            let _ = persistence.delete(&id).await;
-        }
-
-        // Create multiple conversations
-        for i in 0..3 {
-            let conversation = Conversation::new(
-                format!("Test Conversation {}", i),
-                RoleName::new("Test Role"),
-            );
-            persistence.save(&conversation).await.unwrap();
-        }
-
-        // List
-        let summaries = persistence.list_summaries().await.unwrap();
-        assert_eq!(summaries.len(), 3);
+    fn file_storage(dir: &std::path::Path) -> Arc<DeviceStorage> {
+        let settings = crate::memory::create_memory_only_device_settings().unwrap();
+        let mut settings = settings;
+        settings.profiles.clear();
+        settings.profiles.insert(
+            "file".to_string(),
+            HashMap::from([
+                ("type".to_string(), "file".to_string()),
+                (
+                    "root".to_string(),
+                    dir.join("store").to_string_lossy().to_string(),
+                ),
+            ]),
+        );
+        Arc::new(DeviceStorage::from_settings_lazy(settings).unwrap())
     }
 
+    /// On real files: list, delete, and the per-conversation summaries.
     #[tokio::test]
-    #[serial]
-    async fn test_conversation_persistence_delete() {
-        // Initialize memory-only storage for testing
-        let _ = DeviceStorage::init_memory_only().await.unwrap();
+    async fn conversations_on_a_file_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = FileConversationPersistence::with_storage(file_storage(dir.path()));
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let c = Conversation::new(format!("Conversation {i}"), RoleName::new("Role"));
+            persistence.save(&c).await.unwrap();
+            ids.push(c.id);
+        }
+        assert_eq!(persistence.list_summaries().await.unwrap().len(), 3);
+        let mut listed = persistence.list_ids().await.unwrap();
+        listed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(listed, ids);
 
-        let persistence = OpenDALConversationPersistence::new();
-        let conversation =
-            Conversation::new("Test Conversation".to_string(), RoleName::new("Test Role"));
+        persistence.delete(&ids[0]).await.unwrap();
+        assert!(!persistence.exists(&ids[0]).await.unwrap());
+        assert!(persistence.exists(&ids[1]).await.unwrap());
+        assert_eq!(persistence.list_summaries().await.unwrap().len(), 2);
+    }
 
-        // Save
-        persistence.save(&conversation).await.unwrap();
-        assert!(persistence.exists(&conversation.id).await.unwrap());
+    /// Two writers saving different conversations at once both survive:
+    /// there is no shared index to lose an update in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = file_storage(dir.path());
+        let mut tasks = Vec::new();
+        for w in 0..4 {
+            // A separate persistence per writer, as separate processes have.
+            let p = FileConversationPersistence::with_storage(Arc::new((*storage).clone()));
+            tasks.push(tokio::spawn(async move {
+                for i in 0..25 {
+                    let c = Conversation::new(format!("w{w}-{i}"), RoleName::new("Role"));
+                    p.save(&c).await.unwrap();
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let persistence = FileConversationPersistence::with_storage(storage);
+        assert_eq!(persistence.list_ids().await.unwrap().len(), 100);
+    }
 
-        // Delete
-        persistence.delete(&conversation.id).await.unwrap();
-        assert!(!persistence.exists(&conversation.id).await.unwrap());
+    /// With a memory profile ranked before the file profile, a new process
+    /// (empty memory) still lists and loads what the file profile holds.
+    #[tokio::test]
+    async fn a_memory_profile_in_front_never_hides_the_file_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings =
+            crate::memory::create_multi_profile_device_settings(&dir.path().join("store")).unwrap();
+        let first = FileConversationPersistence::with_storage(Arc::new(
+            DeviceStorage::from_settings_lazy(settings.clone()).unwrap(),
+        ));
+        let c = Conversation::new("Kept".to_string(), RoleName::new("Role"));
+        first.save(&c).await.unwrap();
+        // A restart: a new storage, whose memory profile is empty.
+        let second = FileConversationPersistence::with_storage(Arc::new(
+            DeviceStorage::from_settings_lazy(settings).unwrap(),
+        ));
+        assert!(second.exists(&c.id).await.unwrap());
+        assert_eq!(second.load(&c.id).await.unwrap().title, "Kept");
+        assert_eq!(second.list_ids().await.unwrap(), vec![c.id.clone()]);
+    }
+
+    /// A summary whose body is gone (a crash during delete) is skipped and
+    /// removed.
+    #[tokio::test]
+    async fn an_orphaned_summary_is_skipped_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = file_storage(dir.path());
+        let persistence = FileConversationPersistence::with_storage(Arc::clone(&storage));
+        let c = Conversation::new("Orphan".to_string(), RoleName::new("Role"));
+        persistence.save(&c).await.unwrap();
+        storage
+            .fastest()
+            .delete(&FileConversationPersistence::body_key(&c.id))
+            .await
+            .unwrap();
+        assert!(persistence.list_summaries().await.unwrap().is_empty());
+        assert!(
+            !storage
+                .fastest()
+                .exists(&FileConversationPersistence::summary_key(&c.id))
+                .await
+                .unwrap()
+        );
     }
 }

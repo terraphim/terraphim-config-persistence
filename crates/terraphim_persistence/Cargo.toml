@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_persistence"
-version = "1.20.2"
+version = "3.1.2"
 edition.workspace = true
 authors = ["Terraphim Contributors"]
 description = "Terraphim persistence layer"
@@ -13,65 +13,45 @@ readme = "../../README.md"
 
 
 [dependencies]
-terraphim_settings = { path = "../terraphim_settings", version = "1.0.0" }
-terraphim_types = { version = "1.0.0" }
+terraphim_settings = { path = "../terraphim_settings", version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
+# The plain-file store (ADR-3756 revision 2, terraphim-ai#3756 comment 134090).
+terraphim_store = { path = "../terraphim_store", version = "=3.1.2" }
 
-tracing-subscriber = { version = "0.3", features = [
-    "env-filter",
-    "tracing-log",
-] }
 async-once-cell = "0.5.3"
 async-trait = { workspace = true }
 log = { workspace = true }
-opendal = { version = "0.54", default-features = false, features = [
-    "services-memory",  # Always needed
-] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "sync"] }
-regex = "1.12.3"
-rusqlite = { version = "0.32", optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 chrono = { workspace = true }
-zstd = "0.13"
 tracing = { workspace = true }
-
-
+# Only for the opt-in `s3` profile; local storage never uses opendal.
+opendal = { version = "0.58", default-features = false, optional = true, features = ["services-s3"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-
 temp-env = "0.3.6"
 serial_test = "3.3.1"
 tokio = { workspace = true }
-test-env-log = "0.2"
 
 [features]
-# Default features for TUI and Desktop (NO S3/cloud services)
-default = ["sqlite", "dashmap", "memory"]
+default = []
 
-# Core backends (always available for TUI/Desktop)
-memory = []  # Built into OpenDAL core
-sqlite = ["opendal/services-sqlite", "rusqlite"]
-dashmap = ["opendal/services-dashmap"]
+# The `file` and `memory` profiles are always compiled.
+memory = []
 
-# Optional cloud backends (NOT in default - server only)
-s3 = ["opendal/services-s3"]  # Only for server deployments
-# atomicserver = ["opendal/services-atomicserver"]  # Removed in opendal 0.54
+# The opt-in `s3` profile, through opendal. Off by default.
+s3 = ["dep:opendal"]
+server = ["s3"]
+all-backends = ["server"]
 
-# Optional local backends
-redis = ["opendal/services-redis"]
-redb = ["opendal/services-redb"]
-ipfs = ["opendal/services-ipfs"]
-
-# Server profile with cloud support
-server = ["s3"]  # Removed atomicserver (not available in opendal 0.54)
-all-backends = ["server", "redis", "redb", "ipfs"]
-
-# Legacy feature names for backwards compatibility
-services-dashmap = ["dashmap"]
-services-sqlite = ["sqlite"]
+# Deprecated in 3.0.0 and empty: kept so manifests that enable them still
+# resolve. A profile of `type = "redb"` or `"dashmap"` is a start-up error;
+# move redb or sqlite data with terraphim-store-migrate.
+redb = []
+dashmap = []
+services-redb = []
+services-dashmap = []
 services-s3 = ["s3"]
-services-redis = ["redis"]
-services-redb = ["redb"]
-services-ipfs = ["ipfs"]

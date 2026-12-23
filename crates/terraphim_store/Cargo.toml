@@ -1,0 +1,18 @@
+[package]
+name = "terraphim_store"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Terraphim plain-file store: one checksummed file per key, atomic replace, no locks"
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords = ["terraphim", "storage", "atomic", "filesystem"]
+categories = ["filesystem", "database-implementations"]
+
+# std only: no async runtime, no serde (ADR-3756 revision 2,
+# terraphim-ai#3756 comment 134090).
+[dependencies]
+terraphim_store_core = { path = "../terraphim_store_core", version = "=3.1.2" }

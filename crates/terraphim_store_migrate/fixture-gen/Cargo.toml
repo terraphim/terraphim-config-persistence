@@ -1,0 +1,16 @@
+# Generates tests/fixtures/persistence-1.23.1.sqlite with the published
+# terraphim_persistence 1.23.1 (crates.io), so the migrator is tested on a
+# store the 1.x line really wrote. Its own workspace; not built by CI.
+# Run: TERRAPHIM_SETTINGS_PATH=<dir with settings.toml> cargo run --release
+[package]
+name = "fixture-gen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+terraphim_persistence = { version = "=1.23.1", features = ["sqlite"] }
+terraphim_types = "*"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

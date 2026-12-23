@@ -1,37 +1,29 @@
-The goal of persistence crate is to crate a layer of abstraction using OpenDAL.
-The idea is that writes will go everywhere in async mode, but all reads will be from fastest operator.
-see ./examples/simple_struct.rs
+# terraphim_persistence
 
-save_to_one will save to single profile
-save to all will save to all available profile
-load will load from fastest profile
+The storage layer for Terraphim. From 3.0.0 it sits on the plain-file store, `terraphim_store` (ADR-3756 revision 2): one checksummed file per key, replaced atomically, with no locks. Every process on a host shares one store. See `examples/simple_struct.rs`.
 
+- `save_to_one` saves to a single profile.
+- `save` saves to every configured profile.
+- `load` reads from the profiles in rank order (memory, then file, then s3).
 
-Config file here is to define available services for persistence layer.
-It is taken from:
-https://github.com/apache/incubator-opendal/tree/main/bin/oli with minor modifications:
-prefix for env variables shall be TERRAPHIM_PROFILE instead of OLI_PROFILE
-profile name can't have spaces
+Profiles come from the settings file (`terraphim_settings`), with the `TERRAPHIM_` prefix for environment overrides:
 
-it will parse all profiles and then measure load speed for each operator, current profile config:
+```toml
+# The plain-file store; `root` is its directory.
+[profiles.file]
+type = "file"
+root = "${TERRAPHIM_DATA_PATH:-~/.terraphim}/store"
+
+# Process memory, for tests.
+[profiles.memory]
+type = "memory"
+
+# Only with the opt-in `s3` feature.
+# [profiles.s3]
+# type = "s3"
+# bucket = "terraphim"
 ```
-[profiles.s3]
-type = "s3"
-bucket = "test"
-region = "us-east-1"
-endpoint = "http://rpi4node3:8333/"
-access_key_id = ""
-secret_access_key = ""
 
-[profiles.sled]
-type = "sled"
-datadir= "/tmp/opendal/sled"
+`DeviceStorage::instance` is lazy: nothing touches the disk until the first operation. A process that must fail closed calls `DeviceStorage::probe` at start-up, or builds its storage with `DeviceStorage::from_settings`, which probes.
 
-[profiles.dash]
-type = "dashmap"
-root = "/tmp/dashmaptest"
-
-[profiles.rock]
-type = "rocksdb"
-datadir = "/tmp/opendal/rocksdb"
-```
+A 1.x `sqlite` or `redb` profile is a start-up error. Move its data once with `terraphim-store-migrate`.

@@ -6,8 +6,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-#[cfg(not(feature = "native"))]
-use wasm_bindgen::prelude::*;
 
 /// The main entry point for interacting with an Atomic Server.
 ///
@@ -36,11 +34,10 @@ impl Store {
     pub fn new(config: Config) -> Result<Self> {
         #[cfg(feature = "native")]
         {
-            let client = reqwest::Client::builder()
+            let client = terraphim_types::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .user_agent("Terraphim-Atomic-Client/1.0")
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+                .build()?;
             Ok(Self { config, client })
         }
 

@@ -1,40 +1,59 @@
 //! Storage abstraction layer for Terraphim AI.
 //!
-//! Provides a unified interface over multiple OpenDAL-backed storage operators
-//! (memory, DashMap, SQLite, S3). Operators are ordered by speed; slower
-//! backends write back to the fastest operator transparently via a fire-and-forget
-//! `tokio::spawn` so the load path is never blocked.
+//! From 3.0.0 storage is the plain-file store (ADR-3756 revision 2,
+//! terraphim-ai#3756 comment 134090): one checksummed file per key,
+//! replaced atomically, with no locks anywhere ([`terraphim_store`]). A
+//! settings profile is `type = "file"` (with `root`), `type = "memory"`, or,
+//! with the opt-in `s3` feature, `type = "s3"`.
 //!
-//! Objects larger than 1 MB are compressed with zstd before being stored.
-//! If a cached entry fails to deserialise (schema evolution), it is evicted
-//! and the value is re-fetched from the persistent backend.
+//! - **Lazy.** [`DeviceStorage::instance`] reads the settings and touches no
+//!   disk; the first read or write does. A command that needs no storage
+//!   never opens it.
+//! - **Probing.** [`DeviceStorage::from_settings`] and [`DeviceStorage::probe`]
+//!   create and check every file store. After a probe, an operation that
+//!   finds a store's directory gone reports it `Unavailable`, never an empty
+//!   store. Availability is measured once per operation, so a removal after
+//!   that point is reported by the next operation. The probe state is per
+//!   handle (one `DeviceStorage` and its clones): another, unprobed handle,
+//!   in this process or another, may re-create the path as a new, empty store.
+//!   Long-running processes (server, orchestrator, tinyclaw) probe at start-up.
+//! - **Concurrency.** Writers need no lock: the last write of a key wins.
+//!   Keeping one writer per key, where a caller needs it, is the caller's job.
+//! - **Data classes.** A [`Persistable`] is [`DataClass::Durable`] unless it
+//!   says otherwise. Durable values are synced to disk before a save returns,
+//!   and a damaged or unreadable durable value is an error, never deleted.
+//!   [`DataClass::Cache`] values (thesauri, documents) are written without
+//!   syncs; a damaged one is evicted and reported as missing, so its owner
+//!   rebuilds it.
 //!
 //! # Key Types
 //!
-//! - [`DeviceStorage`] -- singleton wrapping all configured operators
-//! - [`conversation::ConversationPersistence`] -- trait for storing and loading conversations
+//! - [`DeviceStorage`] -- the configured profiles
+//! - [`ProfileStore`] -- one profile, for raw keys
 //! - [`Persistable`] -- blanket trait implemented by every serialisable type
+//! - [`conversation::ConversationPersistence`] -- conversations
+//! - [`selection`] -- the role selection every process on a host shares
 
-pub mod compression;
 pub mod conversation;
 pub mod document;
 pub mod error;
 pub mod memory;
+pub mod profile_store;
+pub mod selection;
 pub mod settings;
 pub mod thesaurus;
 
 use async_once_cell::OnceCell as AsyncOnceCell;
 use async_trait::async_trait;
-use opendal::Operator;
+pub use error::{StorageError, StorageErrorKind};
+pub use profile_store::ProfileStore;
 use serde::{Serialize, de::DeserializeOwned};
 use terraphim_settings::DeviceSettings;
+use terraphim_store::Durability;
 use tracing::{Instrument, debug_span};
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use terraphim_types::Document;
-
-use crate::compression::{maybe_compress, maybe_decompress};
 
 /// Expand tilde (~) in paths to the user's home directory
 fn expand_tilde(path: &str) -> String {
@@ -52,170 +71,190 @@ fn expand_tilde(path: &str) -> String {
 
 pub use error::{Error, Result};
 
+/// In a profile value, replaced by [`instance_name`]. The shipped settings
+/// no longer use it (every process on a host shares one store), but a
+/// profile may, to keep an instance's data apart.
+pub const INSTANCE_PLACEHOLDER: &str = "{instance}";
+
+/// This process's instance name: `TERRAPHIM_INSTANCE` when set and not
+/// empty, else the executable's file stem (`terraphim_server`,
+/// `terraphim-agent`, ...), else `default`. Only ASCII letters, digits, `-`,
+/// `_` and `.` are kept, so the name is one safe path component.
+pub fn instance_name() -> String {
+    let raw = std::env::var("TERRAPHIM_INSTANCE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_default();
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let clean = clean.trim_start_matches('.').to_string();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+/// The host's shared role selection directory for `settings`:
+/// `<default_data_path>/selection` (see [`selection`]).
+pub fn selection_dir(settings: &DeviceSettings) -> std::path::PathBuf {
+    selection::dir_in(std::path::Path::new(&expand_tilde(
+        &settings.default_data_path,
+    )))
+}
+
 static DEVICE_STORAGE: AsyncOnceCell<DeviceStorage> = AsyncOnceCell::new();
 
-/// Singleton wrapping all configured storage operators.
+/// One configured profile.
+#[derive(Debug, Clone)]
+pub(crate) struct NamedProfile {
+    pub(crate) name: String,
+    pub(crate) rank: u128,
+    pub(crate) store: ProfileStore,
+}
+
+/// The configured storage profiles, lowest rank first (`memory`, then
+/// `file`, then `s3`; ties by name).
 ///
-/// Operators are stored in `ops` keyed by name with their latency (ns) as the
-/// second element. `fastest_op` is a pre-resolved clone of the lowest-latency
-/// operator and is used as the cache write-back target.
-///
-/// Obtain the global instance via [`DeviceStorage::instance`]. Use
-/// [`DeviceStorage::init_memory_only`] in tests to avoid touching the filesystem.
-#[derive(Debug)]
+/// Obtain the process-wide instance with [`DeviceStorage::instance`]. Use
+/// [`DeviceStorage::init_memory_only`] in tests to avoid touching the
+/// filesystem. Cheap to clone.
+#[derive(Debug, Clone)]
 pub struct DeviceStorage {
-    pub ops: HashMap<String, (Operator, u128)>,
-    pub fastest_op: Operator,
+    profiles: Vec<NamedProfile>,
 }
 
 impl DeviceStorage {
-    /// Return the process-wide singleton, initialising it on first call.
+    pub(crate) fn from_profiles(mut profiles: Vec<NamedProfile>) -> Result<Self> {
+        if profiles.is_empty() {
+            return Err(Error::NoOperator);
+        }
+        profiles.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.name.cmp(&b.name)));
+        Ok(Self { profiles })
+    }
+
+    /// Return the process-wide storage, building it from the settings file
+    /// on first call. Lazy: nothing is read from or written to the stores
+    /// until the first operation.
     pub async fn instance() -> Result<&'static DeviceStorage> {
         let storage = DEVICE_STORAGE
             .get_or_try_init(async {
-                let initialized_storage = init_device_storage().await?;
-                Ok::<DeviceStorage, Error>(initialized_storage)
+                let settings = load_settings()?;
+                DeviceStorage::from_settings_lazy(settings)
             })
             .await?;
         Ok(storage)
     }
 
-    /// Initialize device storage with memory-only settings for tests
-    ///
-    /// This is useful for tests that don't want to use filesystem or external services
+    /// Initialise the process-wide storage with one memory profile, for
+    /// tests. If the storage was already initialised, it is returned as is.
     pub async fn init_memory_only() -> Result<&'static DeviceStorage> {
         let storage = DEVICE_STORAGE
             .get_or_try_init(async {
                 let settings = memory::create_memory_only_device_settings()?;
-                let initialized_storage = init_device_storage_with_settings(settings).await?;
-                Ok::<DeviceStorage, Error>(initialized_storage)
+                DeviceStorage::from_settings_lazy(settings)
             })
             .await?;
         Ok(storage)
     }
 
-    /// Get an `Arc<DeviceStorage>` instance safely
-    ///
-    /// This is a safe alternative to using unsafe ptr::read operations.
-    /// It initializes storage if needed and returns an Arc clone.
-    pub async fn arc_instance() -> Result<Arc<DeviceStorage>> {
-        let storage_ref = Self::instance().await?;
-
-        // Create a new DeviceStorage with cloned data rather than using unsafe code
-        let safe_storage = DeviceStorage {
-            ops: storage_ref.ops.clone(),
-            fastest_op: storage_ref.fastest_op.clone(),
-        };
-
-        Ok(Arc::new(safe_storage))
+    /// Builds storage from `settings` directly, outside the process-wide
+    /// singleton, for a process that holds its own settings (terraphim-ai#3720
+    /// decision 5, tinyclaw). Every profile is built and probed: a profile
+    /// that cannot be built, or a file store that cannot be created or
+    /// written, is an error here, so the caller fails closed at start-up.
+    /// An `s3` profile is not contacted by the probe: an unreachable bucket
+    /// or bad credentials surface at its first operation.
+    pub async fn from_settings(settings: DeviceSettings) -> Result<DeviceStorage> {
+        let storage = Self::from_settings_lazy(settings)?;
+        storage.probe().await?;
+        Ok(storage)
     }
 
-    /// Get an `Arc<DeviceStorage>` instance using memory-only backend safely
-    ///
-    /// This is a safe alternative to using unsafe ptr::read operations for tests.
+    /// Builds storage from `settings` without touching any store. A
+    /// profile that cannot be built (an unknown or removed scheme, a file
+    /// profile without `root`) is still an error.
+    pub fn from_settings_lazy(settings: DeviceSettings) -> Result<DeviceStorage> {
+        log::debug!(
+            "Building storage from {} profiles: {:?}",
+            settings.profiles.len(),
+            settings.profiles.keys().collect::<Vec<_>>()
+        );
+        Self::from_profiles(settings::parse_profiles(&settings)?)
+    }
+
+    /// Probes every profile (see [`ProfileStore::probe`]): file stores are
+    /// created if missing, and checked. From then on an operation on this
+    /// handle (or a clone) that finds a file store's directory gone reports it
+    /// `Unavailable`, never an empty store; see the crate docs for the
+    /// per-operation and per-handle limits. Call it at start-up in a process
+    /// that must fail closed.
+    pub async fn probe(&self) -> Result<()> {
+        for profile in &self.profiles {
+            // A storage error names the path at fault and keeps its kind
+            // (Unavailable, Incompatible) for callers that match on it.
+            if let Err(e) = profile.store.probe().await {
+                log::error!("storage profile `{}` failed its probe: {e}", profile.name);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The process-wide storage as an `Arc`, initialising it if needed.
+    pub async fn arc_instance() -> Result<Arc<DeviceStorage>> {
+        Ok(Arc::new(Self::instance().await?.clone()))
+    }
+
+    /// The process-wide storage as an `Arc`, initialised memory-only if it
+    /// was not initialised yet.
     pub async fn arc_memory_only() -> Result<Arc<DeviceStorage>> {
-        let storage_ref = Self::init_memory_only().await?;
-
-        // Create a new DeviceStorage with cloned data rather than using unsafe code
-        let safe_storage = DeviceStorage {
-            ops: storage_ref.ops.clone(),
-            fastest_op: storage_ref.fastest_op.clone(),
-        };
-
-        Ok(Arc::new(safe_storage))
+        Ok(Arc::new(Self::init_memory_only().await?.clone()))
     }
 }
 
-async fn init_device_storage() -> Result<DeviceStorage> {
-    // Use platform config directory to avoid polluting arbitrary working directories
+/// The settings `DeviceStorage::instance` uses: `TERRAPHIM_SETTINGS_PATH`,
+/// else the platform config directory.
+fn load_settings() -> Result<DeviceSettings> {
     let settings_path = std::env::var("TERRAPHIM_SETTINGS_PATH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| terraphim_settings::DeviceSettings::default_config_path());
-
     log::debug!("Loading settings from: {:?}", settings_path);
-    let settings = DeviceSettings::load_from_env_and_file(Some(settings_path.clone()))?;
-    log::debug!(
-        "Loaded settings with {} profiles: {:?}",
-        settings.profiles.len(),
-        settings.profiles.keys().collect::<Vec<_>>()
-    );
-    init_device_storage_with_settings(settings).await
+    Ok(DeviceSettings::load_from_env_and_file(Some(settings_path))?)
 }
 
-async fn init_device_storage_with_settings(settings: DeviceSettings) -> Result<DeviceStorage> {
-    log::info!("Loaded settings: {:?}", settings);
+/// How a [`Persistable`] value is stored and what happens when it is damaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataClass {
+    /// Synced to disk before a save returns. A damaged or unparseable value
+    /// is an error, and is never deleted.
+    Durable,
+    /// Rebuildable: written without syncs. A damaged or unparseable value is
+    /// evicted and reported as not found, so its owner rebuilds it.
+    Cache,
+}
 
-    // Pre-create directories for storage backends that need them
-    // Expand tilde in paths to support home directory references
-    for profile in settings.profiles.values() {
-        let unknown = "unknown".to_string();
-        let profile_type = profile.get("type").unwrap_or(&unknown);
-        match profile_type.as_str() {
-            "sqlite" => {
-                if let Some(datadir) = profile.get("datadir")
-                    && !datadir.is_empty()
-                {
-                    let expanded = expand_tilde(datadir);
-                    log::info!("Pre-creating SQLite directory: {}", expanded);
-                    if let Err(e) = std::fs::create_dir_all(&expanded) {
-                        log::warn!("Failed to create SQLite directory '{}': {}", expanded, e);
-                    } else {
-                        log::info!("Created SQLite directory: {}", expanded);
-                    }
-                }
-            }
-            "redb" => {
-                if let Some(datadir) = profile.get("datadir")
-                    && !datadir.is_empty()
-                {
-                    let expanded = expand_tilde(datadir);
-                    log::info!("Pre-creating ReDB directory: {}", expanded);
-                    if let Err(e) = std::fs::create_dir_all(&expanded) {
-                        log::warn!("Failed to create ReDB directory '{}': {}", expanded, e);
-                    } else {
-                        log::info!("Created ReDB directory: {}", expanded);
-                    }
-                }
-            }
-            "dashmap" => {
-                if let Some(root) = profile.get("root")
-                    && !root.is_empty()
-                {
-                    let expanded = expand_tilde(root);
-                    log::info!("Pre-creating DashMap directory: {}", expanded);
-                    if let Err(e) = std::fs::create_dir_all(&expanded) {
-                        log::warn!("Failed to create DashMap directory '{}': {}", expanded, e);
-                    } else {
-                        log::info!("Created DashMap directory: {}", expanded);
-                    }
-                }
-            }
-            _ => {}
+impl DataClass {
+    fn durability(self) -> Durability {
+        match self {
+            DataClass::Durable => Durability::Durable,
+            DataClass::Cache => Durability::Cache,
         }
     }
-
-    let operators = settings::parse_profiles(&settings).await?;
-    let mut ops_vec: Vec<(&String, &(Operator, u128))> = operators.iter().collect();
-    ops_vec.sort_by_key(|&(_, (_, speed))| speed);
-
-    let ops: HashMap<String, (Operator, u128)> = ops_vec
-        .into_iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
-    let fastest_op = match ops.values().next() {
-        Some((op, _)) => op.clone(),
-        None => return Err(Error::NoOperator),
-    };
-
-    Ok(DeviceStorage { ops, fastest_op })
 }
 
 /// A trait for persisting objects
 ///
-/// This trait is used to save and load objects to and from the fastest operator
-/// An operator is a storage backend that implements the `opendal::Operator`
-/// trait, such as a file system, a database, or a cloud storage service.
+/// Values are stored as JSON under [`Persistable::get_key`] in every
+/// configured profile, and loaded from the lowest-ranked profile that holds
+/// them.
 #[async_trait]
 pub trait Persistable: Serialize + DeserializeOwned {
     /// Create a new instance
@@ -232,284 +271,152 @@ pub trait Persistable: Serialize + DeserializeOwned {
     where
         Self: Sized;
 
-    /// Load the configuration
-    async fn load_config(&self) -> Result<(HashMap<String, (Operator, u128)>, Operator)> {
-        let state = DeviceStorage::instance().await?;
-        Ok((state.ops.clone(), state.fastest_op.clone()))
+    /// The process-wide storage, initialising it on first use.
+    async fn storage(&self) -> Result<&'static DeviceStorage> {
+        DeviceStorage::instance().await
+    }
+
+    /// Whether this value is durable state or a rebuildable cache. Durable
+    /// unless an implementation says otherwise.
+    fn data_class(&self) -> DataClass {
+        DataClass::Durable
     }
 
     /// Save to all profiles
     async fn save_to_all(&self) -> Result<()> {
-        let (ops, _fastest_op) = &self.load_config().await?;
+        let storage = self.storage().await?;
         let key = self.get_key();
-        let serde_str = serde_json::to_string(&self)?;
-        for (op, _time) in ops.values() {
-            log::debug!("Saving to operator: {:?}", op);
-            op.write(&key, serde_str.clone()).await?;
+        let bytes = serde_json::to_vec(&self)?;
+        let durability = self.data_class().durability();
+        for (name, store, _rank) in storage.profiles() {
+            log::debug!("Saving '{}' to profile '{}'", key, name);
+            store.put(&key, bytes.clone(), durability).await?;
         }
         Ok(())
     }
 
     /// Save to a single profile
     async fn save_to_profile(&self, profile_name: &str) -> Result<()> {
-        let (ops, _fastest_op) = &self.load_config().await?;
+        let storage = self.storage().await?;
         let key = self.get_key();
-        let serde_str = serde_json::to_string(&self)?;
-
-        ops.get(profile_name)
-            .ok_or_else(|| {
-                Error::Profile(format!(
-                    "Unknown profile name: {profile_name}. Available profiles: {}",
-                    ops.keys()
-                        .map(|k| k.as_str())
-                        .collect::<Vec<&str>>()
-                        .join(", ")
-                ))
-            })?
-            .0
-            .write(&key, serde_str.clone())
-            .await
-            .map_err(|e| Error::OpenDal(Box::new(e)))?;
-
-        Ok(())
+        let bytes = serde_json::to_vec(&self)?;
+        let store = storage.profile(profile_name).ok_or_else(|| {
+            Error::Profile(format!(
+                "Unknown profile name: {profile_name}. Available profiles: {}",
+                storage.profile_names().collect::<Vec<&str>>().join(", ")
+            ))
+        })?;
+        store.put(&key, bytes, self.data_class().durability()).await
     }
 
-    /// Load from operators with fallback mechanism and cache warm-up
+    /// Load `key` from the profiles in rank order.
     ///
-    /// This function tries to load the object from storage backends in speed order.
-    /// If the fastest operator fails, it will try the next fastest, and so on.
-    /// When data is successfully loaded from a fallback (slower) operator,
-    /// it is asynchronously written to the fastest operator for future access.
+    /// A profile that does not hold the key is skipped. What happens to a
+    /// damaged or unparseable value depends on [`Persistable::data_class`]:
+    /// a cache entry is evicted from that profile and the next profile is
+    /// tried; a durable value is an error, and is left in place. Any other
+    /// storage error (an unavailable store) is an error.
     ///
-    /// # Cache Write-back Behavior
-    /// - Non-blocking: Uses tokio::spawn for fire-and-forget
-    /// - Best-effort: Failures logged at debug level, don't affect load
-    /// - Compressed: Objects over 1MB are compressed with zstd
-    /// - Schema evolution: If cached data fails to deserialize, cache is cleared and refetched
-    async fn load_from_operator(&self, key: &str, _op: &Operator) -> Result<Self>
+    /// The `profile` argument is not used: the load always tries the
+    /// profiles in rank order.
+    async fn load_from_profile(&self, key: &str, _profile: &ProfileStore) -> Result<Self>
     where
         Self: Sized,
     {
-        let span = debug_span!("load_from_operator", key = %key);
+        let span = debug_span!("load_from_profile", key = %key);
         async {
-            let (ops, fastest_op) = &self.load_config().await?;
-
-            // Helper to check existence and read from an operator with decompression support
-            async fn try_read_from_op<T: DeserializeOwned>(
-                op: &Operator,
-                key: &str,
-                profile_name: Option<&str>,
-            ) -> Option<std::result::Result<T, Error>> {
-                let span = debug_span!("try_read", profile = ?profile_name);
-                async {
-                    // Use stat() first to check existence - this doesn't trigger WARN-level logging
-                    match op.stat(key).await {
-                        Ok(_) => {
-                            // File exists, proceed with read
-                            match op.read(key).await {
-                                Ok(bs) => {
-                                    // Try to decompress if needed
-                                    let data = match maybe_decompress(&bs.to_vec()) {
-                                        Ok(decompressed) => decompressed,
-                                        Err(e) => {
-                                            log::debug!("Decompression failed for '{}', using raw data: {}", key, e);
-                                            bs.to_vec()
-                                        }
-                                    };
-
-                                    match serde_json::from_slice(&data) {
-                                        Ok(obj) => {
-                                            if let Some(name) = profile_name {
-                                                log::debug!("Loaded '{}' from profile '{}'", key, name);
-                                            } else {
-                                                log::debug!("Loaded '{}' from fastest operator (cache hit)", key);
-                                            }
-                                            Some(Ok(obj))
-                                        }
-                                        Err(e) => {
-                                            log::warn!("Failed to deserialize '{}': {}", key, e);
-                                            Some(Err(Error::Json(e)))
-                                        }
-                                    }
-                                },
-                                Err(e) => {
-                                    log::debug!("Failed to read '{}' after stat: {}", key, e);
-                                    Some(Err(e.into()))
-                                }
-                            }
+            let storage = self.storage().await?;
+            let class = self.data_class();
+            for (name, store, _rank) in storage.profiles() {
+                let bytes = match store.read(key).await {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.is_not_found() => continue,
+                    Err(e)
+                        if class == DataClass::Cache
+                            && e.storage_kind() == Some(StorageErrorKind::Corrupt) =>
+                    {
+                        log::warn!("Evicting damaged cache entry '{key}' from profile '{name}': {e}");
+                        if let Err(e) = store.delete(key).await {
+                            log::warn!("Could not evict '{key}' from profile '{name}': {e}");
                         }
-                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
-                            // File doesn't exist - this is expected on first run, log at debug
-                            log::debug!("File '{}' not found in storage (cache miss)", key);
-                            None
-                        }
-                        Err(e) => {
-                            log::debug!("Failed to stat '{}': {}", key, e);
-                            Some(Err(e.into()))
-                        }
+                        continue;
                     }
-                }.instrument(span).await
-            }
-
-            // First try the fastest operator
-            let schema_evolution_detected = {
-                let fastest_result = try_read_from_op::<Self>(fastest_op, key, None).await;
-
-                // Process the result - consume it fully before any awaits
-                match fastest_result {
-                    Some(Ok(obj)) => return Ok(obj),
-                    Some(Err(Error::Json(_))) => true,   // Schema evolution detected
-                    Some(Err(_)) => false,              // Other error, try fallback
-                    None => false,                      // Not found, try fallback
+                    Err(e) => return Err(e),
+                };
+                // `Self` need not be `Send`, so the parsed value must not be
+                // held across the eviction's await: return it, or keep only
+                // the (Send) parse error.
+                let parse_error = match serde_json::from_slice::<Self>(&bytes) {
+                    Ok(obj) => {
+                        log::debug!("Loaded '{}' from profile '{}'", key, name);
+                        return Ok(obj);
+                    }
+                    Err(e) => e,
+                };
+                if class == DataClass::Durable {
+                    return Err(Error::Json(parse_error));
                 }
-                // fastest_result is dropped here
-            };
-
-            // Handle schema evolution outside the scope to avoid Send issues
-            if schema_evolution_detected {
                 log::info!(
-                    "Schema evolution detected for '{}': clearing cache and refetching",
-                    key
+                    "Evicting cache entry '{key}' from profile '{name}' that no longer parses: {parse_error}"
                 );
-                let delete_span = debug_span!("cache_clear", key = %key);
-                async {
-                    if let Err(e) = fastest_op.delete(key).await {
-                        log::debug!("Failed to delete stale cache entry '{}': {}", key, e);
-                    } else {
-                        log::debug!("Deleted stale cache entry '{}'", key);
-                    }
-                }.instrument(delete_span).await;
-            }
-
-            // If fastest operator failed or file not found, try all operators in speed order
-            let mut ops_vec: Vec<(&String, &(Operator, u128))> = ops.iter().collect();
-            ops_vec.sort_by_key(|&(_, (_, speed))| speed);
-
-            for (profile_name, (op, _speed)) in ops_vec {
-                // Skip if this is the same as the fastest operator we already tried
-                if std::ptr::eq(op as *const Operator, fastest_op as *const Operator) {
-                    continue;
-                }
-
-                log::debug!("Trying to load '{}' from profile '{}'", key, profile_name);
-
-                if let Some(result) = try_read_from_op::<Self>(op, key, Some(profile_name)).await {
-                    match result {
-                        Ok(obj) => {
-                            log::info!(
-                                "Successfully loaded '{}' from fallback profile '{}'",
-                                key,
-                                profile_name
-                            );
-
-                            // Cache write-back: write to fastest operator (non-blocking)
-                            // Only if fastest_op is different from current operator (already checked above)
-                            if let Ok(serialized) = serde_json::to_vec(&obj) {
-                                let fastest = fastest_op.clone();
-                                let k = key.to_string();
-                                let data_len = serialized.len();
-
-                                tokio::spawn(async move {
-                                    let span = debug_span!("cache_writeback", key = %k, size = data_len);
-                                    async {
-                                        // Compress large objects
-                                        let data = maybe_compress(&serialized);
-                                        let compressed = data.len() < serialized.len();
-
-                                        match fastest.write(&k, data).await {
-                                            Ok(_) => {
-                                                if compressed {
-                                                    log::debug!(
-                                                        "Cached '{}' to fastest operator ({} bytes compressed)",
-                                                        k,
-                                                        data_len
-                                                    );
-                                                } else {
-                                                    log::debug!(
-                                                        "Cached '{}' to fastest operator ({} bytes)",
-                                                        k,
-                                                        data_len
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                log::debug!("Cache write-back failed for '{}': {}", k, e);
-                                            }
-                                        }
-                                    }.instrument(span).await
-                                });
-                            }
-
-                            return Ok(obj);
-                        }
-                        Err(Error::Json(_)) => {
-                            // Deserialization error, continue to next
-                        }
-                        Err(_) => {
-                            // Other error, continue to next
-                        }
-                    }
+                if let Err(e) = store.delete(key).await {
+                    log::warn!("Could not evict '{key}' from profile '{name}': {e}");
                 }
             }
-
-            // If all operators failed, return NotFound error (no WARN logged)
-            log::debug!("Config file '{}' not found in any storage backend", key);
+            log::debug!("'{}' not found in any storage profile", key);
             Err(Error::NotFound(key.to_string()))
-        }.instrument(span).await
+        }
+        .instrument(span)
+        .await
     }
 
     fn get_key(&self) -> String;
+
+    /// Lower-case ASCII letters and digits, with every other run of
+    /// characters replaced by one `_`, and no `_` at either end. A key with
+    /// no letter or digit becomes `fallback_<FNV-1a-64 hex>` of the input
+    /// (stable across Rust releases; it was `DefaultHasher` before 3.0.0).
     fn normalize_key(&self, key: &str) -> String {
-        // Replace non-alphanumeric characters with underscores to preserve semantic meaning
-        let re = regex::Regex::new(r"[^a-zA-Z0-9]+").expect("Failed to create regex");
-        let normalized = re.replace_all(key, "_").to_lowercase();
-
-        // Remove leading/trailing underscores and collapse multiple underscores
-        let cleaned = normalized.trim_matches('_').to_string();
-        let re_multi = regex::Regex::new(r"_+").expect("Failed to create regex");
-        let final_key = re_multi.replace_all(&cleaned, "_").to_string();
-
-        log::debug!("Key normalization: '{}' → '{}'", key, final_key);
-
-        // Validate that the normalized key is filesystem-safe and reasonable
-        if final_key.is_empty() {
+        let mut normalized = String::with_capacity(key.len());
+        let mut pending_separator = false;
+        for c in key.chars() {
+            if c.is_ascii_alphanumeric() {
+                if pending_separator && !normalized.is_empty() {
+                    normalized.push('_');
+                }
+                pending_separator = false;
+                normalized.push(c.to_ascii_lowercase());
+            } else {
+                pending_separator = true;
+            }
+        }
+        if normalized.is_empty() {
             log::warn!(
                 "Key normalization resulted in empty string for input: '{}'",
                 key
             );
-            // Fallback to hash if normalization fails completely
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            return format!("fallback_{:x}", hasher.finish());
-        } else if final_key.len() > 200 {
-            log::warn!(
-                "Normalized key is very long ({} chars) for input: '{}' → '{}'",
-                final_key.len(),
-                key,
-                final_key
-            );
-        } else if final_key.len() < key.len() / 3 && key.len() > 15 {
-            log::debug!(
-                "Key normalization significantly shortened: '{}' ({} chars) → '{}' ({} chars)",
-                key,
-                key.len(),
-                final_key,
-                final_key.len()
+            return format!(
+                "fallback_{:016x}",
+                terraphim_store::store_core::fnv::fnv1a64(key.as_bytes())
             );
         }
-
-        final_key
+        if normalized.len() > 200 {
+            log::warn!(
+                "Normalized key is very long ({} chars) for input: '{}'",
+                normalized.len(),
+                key
+            );
+        }
+        log::debug!("Key normalization: '{}' → '{}'", key, normalized);
+        normalized
     }
 }
 
 /// Load multiple documents by their IDs
 ///
-/// This function efficiently loads multiple documents using their IDs.
-/// It uses `tokio::task::JoinSet` to load documents concurrently, which significantly
-/// improves performance when loading many documents from slower storage backends.
-/// Returns a vector of successfully loaded documents.
+/// Loads the documents concurrently with `tokio::task::JoinSet`. Returns the
+/// documents that loaded; a document that fails to load is logged and left
+/// out.
 pub async fn load_documents_by_ids(document_ids: &[String]) -> Result<Vec<Document>> {
     log::debug!(
         "Loading {} documents by IDs: {:?}",
@@ -551,4 +458,60 @@ pub async fn load_documents_by_ids(document_ids: &[String]) -> Result<Vec<Docume
         document_ids.len()
     );
     Ok(documents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Dummy;
+
+    #[async_trait]
+    impl Persistable for Dummy {
+        fn new(_: String) -> Self {
+            Dummy
+        }
+        async fn save(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn save_to_one(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn load(&mut self) -> Result<Self> {
+            Ok(Dummy)
+        }
+        fn get_key(&self) -> String {
+            String::new()
+        }
+    }
+
+    /// The loop gives what the 1.x regular expressions gave
+    /// (`[^a-zA-Z0-9]+` to `_`, lower case, trim `_`, collapse `_+`).
+    #[test]
+    fn normalize_key_matches_the_previous_rules() {
+        for (input, expected) in [
+            ("Simple", "simple"),
+            ("Test Name", "test_name"),
+            ("Test-Name_123", "test_name_123"),
+            ("TeSt NaMe", "test_name"),
+            ("AI/ML Engineer", "ai_ml_engineer"),
+            ("Data & Analytics", "data_analytics"),
+            ("Role (v2.0)", "role_v2_0"),
+            ("__lead__trail__", "lead_trail"),
+            ("caf\u{e9} cr\u{e8}me", "caf_cr_me"),
+            ("a___b", "a_b"),
+        ] {
+            assert_eq!(Dummy.normalize_key(input), expected, "{input:?}");
+        }
+        let fallback = Dummy.normalize_key("!!!");
+        assert_eq!(
+            fallback,
+            format!(
+                "fallback_{:016x}",
+                terraphim_store::store_core::fnv::fnv1a64(b"!!!")
+            )
+        );
+        assert_eq!(Dummy.normalize_key("!!!"), fallback, "stable");
+    }
 }

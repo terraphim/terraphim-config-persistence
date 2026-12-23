@@ -8,35 +8,17 @@ Each deployment - desktop or server - has its own default settings file.
  The settings file is a TOML file with the following structure:
 
 ```toml
-server_hostname = "${TERRAPHIM_SERVER_HOSTNAME}-127.0.0.1:8000"
-api_endpoint="${TERRAPHIM_SERVER_API_ENDPOINT}-http://localhost:8000/api"
+server_hostname = "127.0.0.1:8000"
+api_endpoint = "http://localhost:8000/api"
+initialized = "${TERRAPHIM_INITIALIZED:-false}"
+default_data_path = "${TERRAPHIM_DATA_PATH:-~/.terraphim}"
 
-[profiles.s3]
-type = "s3"
-bucket = "test"
-region = "${TERRAPHIM_PROFILE_S3_REGION:-us-east-1}"
-endpoint = "${TERRAPHIM_PROFILE_S3_ENDPOINT:-http://rpi4node3:8333/}"
-access_key_id = "${AWS_ACCESS_KEY_ID}"
-secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
-
-[profiles.sled]
-type = "sled"
-datadir= "/tmp/opendal/sled"
-
-[profiles.dash]
-type = "dashmap"
-root = "/tmp/dashmaptest"
-
-[profiles.rock]
-type = "rocksdb"
-datadir = "/tmp/opendal/rocksdb"
-
-[profiles.atomicserver]
-endpoint = "${TERRAPHIM_PROFILE_ATOMICSERVER}"
-type = "atomicserver"
-private_key = "${TERRAPHIM_PROFILE_ATOMICSERVER_PRIVATE_KEY}"
-public_key = "${TERRAPHIM_PROFILE_ATOMICSERVER_PUBLIC_KEY}"
-parent_resource_id="${TERRAPHIM_PROFILE_ATOMICSERVER}"
+# Storage (3.0.0, ADR-3756 revision 2): the plain-file store, shared by
+# every Terraphim process on the host. `memory` is the other profile type a
+# default build opens; `s3` needs the `s3` feature of terraphim_persistence.
+[profiles.file]
+type = "file"
+root = "${TERRAPHIM_DATA_PATH:-~/.terraphim}/store"
 ```
 one first start of the application, settings crate checks if the settings file exists.
 If it does not exist, it will copy the settings file from the default folder to ~/.config/terraphim/settings.toml (on Mac and Linux).

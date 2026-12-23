@@ -98,6 +98,18 @@ impl Default for Agent {
     }
 }
 
+/// A signing key from 32 bytes of operating-system randomness.
+///
+/// ed25519-dalek 3 takes its RNG from a newer `rand_core` than this crate's;
+/// a secret key is 32 random bytes, so fill them directly instead of bridging
+/// the two `rand_core` versions.
+fn random_signing_key() -> SigningKey {
+    use rand_core::RngCore;
+    let mut secret = [0u8; 32];
+    rand_core::OsRng.fill_bytes(&mut secret);
+    SigningKey::from_bytes(&secret)
+}
+
 impl Agent {
     /// Creates a new agent with a randomly generated keypair.
     ///
@@ -105,10 +117,7 @@ impl Agent {
     ///
     /// A new agent with a random keypair
     pub fn new() -> Self {
-        // Create a keypair using the rand 0.5 compatible OsRng
-        use rand_core::OsRng as RngCore;
-        let mut csprng = RngCore;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let signing_key = random_signing_key();
         let public_key_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
 
         Self {
@@ -227,9 +236,7 @@ impl Agent {
     ///
     /// A new agent with the given name and a random keypair
     pub fn new_with_name(name: String, server_url: String) -> Self {
-        use rand_core::OsRng as RngCore;
-        let mut csprng = RngCore;
-        let signing_key = SigningKey::generate(&mut csprng);
+        let signing_key = random_signing_key();
         let public_key_b64 = STANDARD.encode(signing_key.verifying_key().as_bytes());
 
         Self {
@@ -370,5 +377,29 @@ impl Agent {
     /// The creation timestamp as a Unix timestamp
     pub fn get_created_at(&self) -> i64 {
         self.created_at
+    }
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    /// A fresh agent's signature verifies under the public key it advertises,
+    /// and two fresh agents do not share a key.
+    #[test]
+    fn a_new_agent_signs_and_its_public_key_verifies() {
+        let agent = Agent::new();
+        let message = b"commit body";
+        let signature = STANDARD.decode(agent.sign(message).unwrap()).unwrap();
+        let public = STANDARD.decode(agent.get_public_key_base64()).unwrap();
+        let key = VerifyingKey::from_bytes(&public.try_into().unwrap()).unwrap();
+        let signature = Signature::from_bytes(&signature.try_into().unwrap());
+        assert!(key.verify(message, &signature).is_ok());
+        assert!(key.verify(b"another body", &signature).is_err());
+        assert_ne!(
+            agent.get_public_key_base64(),
+            Agent::new().get_public_key_base64()
+        );
     }
 }

@@ -10,7 +10,6 @@ pub mod native {
         error::AtomicError,
         types::{Commit, Config},
     };
-    use reqwest::Client;
     use serde_json::Value;
 
     /// Gets a resource from the server.
@@ -24,11 +23,10 @@ pub mod native {
     ///
     /// A Result containing the resource as a JSON value or an error if retrieval fails
     pub async fn get_resource(subject: &str, config: &Config) -> Result<Value> {
-        let client = Client::builder()
+        let client = terraphim_types::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("Terraphim-Atomic-Client/1.0")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+            .build()?;
         let mut request = client.get(subject).header("Accept", "application/json");
 
         // Add authentication headers if an agent is available
@@ -67,11 +65,10 @@ pub mod native {
     ///
     /// A Result containing () or an error if the commit fails
     pub async fn send_commit(commit: &Commit, config: &Config) -> Result<()> {
-        let client = Client::builder()
+        let client = terraphim_types::http_client::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("Terraphim-Atomic-Client/1.0")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+            .build()?;
         let url = format!("{}/commit", config.server_url);
         let request = client
             .post(&url)
@@ -136,13 +133,17 @@ pub mod wasm {
         if let Some(agent) = &config.agent {
             let auth_headers = get_authentication_headers(agent, subject, "GET")?;
             for (key, value) in auth_headers.iter() {
+                // With `native` on, the headers are a reqwest `HeaderMap`
+                // whose values may not be valid UTF-8. Without it they are
+                // a `HashMap<String, String>`.
+                #[cfg(feature = "native")]
+                let value = value
+                    .to_str()
+                    .map_err(|e| AtomicError::Api(format!("Invalid header value: {:?}", e)))?;
+                #[cfg(not(feature = "native"))]
+                let value = value.as_str();
                 headers
-                    .append(
-                        key.as_str(),
-                        value.to_str().map_err(|e| {
-                            AtomicError::Api(format!("Invalid header value: {:?}", e))
-                        })?,
-                    )
+                    .append(key.as_str(), value)
                     .map_err(|e| AtomicError::Api(format!("Failed to append header: {:?}", e)))?;
             }
         }
@@ -168,15 +169,14 @@ pub mod wasm {
         }
 
         // Check content length if available
-        if let Some(content_length) = resp.headers().get("content-length").ok().flatten() {
-            if let Ok(size) = content_length.parse::<usize>() {
-                if size > MAX_RESPONSE_SIZE {
-                    return Err(AtomicError::Api(format!(
-                        "Response too large: {} bytes (max {})",
-                        size, MAX_RESPONSE_SIZE
-                    )));
-                }
-            }
+        if let Some(content_length) = resp.headers().get("content-length").ok().flatten()
+            && let Ok(size) = content_length.parse::<usize>()
+            && size > MAX_RESPONSE_SIZE
+        {
+            return Err(AtomicError::Api(format!(
+                "Response too large: {} bytes (max {})",
+                size, MAX_RESPONSE_SIZE
+            )));
         }
 
         // Get the response as text first to check size
@@ -265,5 +265,17 @@ pub mod wasm {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native", not(target_arch = "wasm32")))]
+mod tests {
+    #[test]
+    fn default_tls_provider_prefers_x25519mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 }

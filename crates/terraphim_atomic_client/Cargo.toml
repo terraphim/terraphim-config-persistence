@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_atomic_client"
-version = "1.19.2"
+version = "3.1.2"
 edition.workspace = true
 description = "Atomic Data client for Terraphim AI"
 documentation = "https://terraphim.ai"
@@ -9,13 +9,17 @@ repository = "https://github.com/terraphim/terraphim-ai"
 keywords = ["ai", "atomic-data", "client", "knowledge-graph"]
 license = "MIT"
 readme = "../../README.md"
+# Registry-only from 3.1.2 (release-train.toml publish = ["terraphim"]): cargo refuses crates.io.
+publish = ["terraphim"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 
 serde_json = { workspace = true }
 
-reqwest = { workspace = true, features = ["json", "rustls-tls"], optional = true }
+reqwest = { workspace = true, features = ["json", "query", "rustls"], optional = true }
+# HTTPS clients that work without a system CA store.
+terraphim_types = { version = "=3.1.2", default-features = false, features = ["http-client"], optional = true }
 
 web-sys = { version = "0.3.69", features = ["Request", "RequestInit", "RequestMode", "Response", "Headers", "Window"], optional = true }
 hex = "0.4"
@@ -25,7 +29,8 @@ wasm-bindgen = { version = "0.2.92", optional = true }
 wasm-bindgen-futures = { version = "0.4.42", optional = true }
 dotenvy = "0.15.7"
 url = { version = "2.5.8", features = ["serde"] }
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+# 3.0: its curve25519-dalek 5.x fixes RUSTSEC-2026-0620 (2.2 pulled 4.1.3).
+ed25519-dalek = "3.0"
 thiserror = { workspace = true }
 
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -37,14 +42,16 @@ cfg-if = "1"
 js-sys = { version = "0.3", optional = true }
 urlencoding = "2.1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls = { workspace = true, optional = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js", "wasm-bindgen"] }
 
 [features]
 default = ["native"]
-native = ["reqwest", "tokio"]
+native = ["reqwest", "tokio", "dep:rustls", "dep:terraphim_types"]
 wasm = ["web-sys", "wasm-bindgen", "wasm-bindgen-futures", "serde-wasm-bindgen", "reqwest", "js-sys"]
-export_store = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

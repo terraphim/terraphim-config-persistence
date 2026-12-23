@@ -3,34 +3,24 @@ api_endpoint="http://localhost:8000/api"
 initialized = "${TERRAPHIM_INITIALIZED:-false}"
 default_data_path = "${TERRAPHIM_DATA_PATH:-~/.terraphim}"
 
-[profiles.s3]
-type = "s3"
-bucket = "test"
-region = "${TERRAPHIM_PROFILE_S3_REGION:-us-east-1}"
-endpoint = "${TERRAPHIM_PROFILE_S3_ENDPOINT:-http://rpi4node3:8333/}"
-access_key_id = "${AWS_ACCESS_KEY_ID}"
-secret_access_key = "${AWS_SECRET_ACCESS_KEY}"
+# Storage profiles (ADR-3756 revision 2). A default 3.0.0 build opens
+# `file` and `memory`. Values are written to every profile and read from the
+# lowest rank first (memory, then file, then s3). A `memory` profile is lost
+# when the process exits, so it is for tests, not for a deployment:
+# [profiles.memory]
+# type = "memory"
 
-[profiles.sled]
-type = "sled"
-datadir= "/tmp/terraphim/sled"
+# The plain-file store, shared by every Terraphim process on this host.
+[profiles.file]
+type = "file"
+root = "${TERRAPHIM_DATA_PATH:-~/.terraphim}/store"
 
-[profiles.dashmap]
-type = "dashmap"
-root = "/tmp/dashmaptest"
-
-[profiles.redb]
-type = "redb"
-datadir = "/tmp/terraphim_redb/terraphim.redb"
-table = "terraphim"
-
-[profiles.sqlite]
-type = "sqlite"
-datadir = "/tmp/terraphim_sqlite"
-
-[profiles.atomicserver]
-endpoint = "${TERRAPHIM_PROFILE_ATOMICSERVER}"
-type = "atomicserver"
-private_key = "${TERRAPHIM_PROFILE_ATOMICSERVER_PRIVATE_KEY}"
-public_key = "${TERRAPHIM_PROFILE_ATOMICSERVER_PUBLIC_KEY}"
-parent_resource_id="${TERRAPHIM_PROFILE_ATOMICSERVER}"
+# An S3 bucket needs a build with the `s3` feature of terraphim_persistence
+# (off by default); without it this profile is a start-up error:
+# [profiles.s3]
+# type = "s3"
+# bucket = "terraphim"
+# region = "${TERRAPHIM_PROFILE_S3_REGION:-us-east-1}"
+# endpoint = "${TERRAPHIM_PROFILE_S3_ENDPOINT:-http://localhost:8333/}"
+# access_key_id = "${AWS_ACCESS_KEY_ID}"
+# secret_access_key = "${AWS_SECRET_ACCESS_KEY}"

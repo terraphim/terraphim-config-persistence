@@ -38,7 +38,10 @@ async fn test_key_normalization_consistency() -> Result<()> {
         // Test Thesaurus key normalization
         let thesaurus = Thesaurus::new(input.to_string());
         let thesaurus_key = thesaurus.get_key();
-        let expected_thesaurus_key = format!("thesaurus_{}", expected_suffix);
+        let expected_thesaurus_key = format!(
+            "thesaurus/{}/unhashed.json",
+            expected_suffix.trim_end_matches(".json")
+        );
         assert_eq!(
             thesaurus_key, expected_thesaurus_key,
             "Thesaurus key mismatch for input '{}': got '{}', expected '{}'",
@@ -51,7 +54,7 @@ async fn test_key_normalization_consistency() -> Result<()> {
             ..Default::default()
         };
         let document_key = document.get_key();
-        let expected_document_key = format!("document_{}", expected_suffix);
+        let expected_document_key = format!("document/{}", expected_suffix);
         assert_eq!(
             document_key, expected_document_key,
             "Document key mismatch for input '{}': got '{}', expected '{}'",
@@ -317,9 +320,9 @@ async fn test_unicode_and_emoji_handling() -> Result<()> {
         let thesaurus = Thesaurus::new(input.to_string());
         let key = thesaurus.get_key();
         let expected_key = if expected_normalized.is_empty() {
-            "thesaurus_.json".to_string()
+            "thesaurus/unhashed.json".to_string()
         } else {
-            format!("thesaurus_{}.json", expected_normalized)
+            format!("thesaurus/{}/unhashed.json", expected_normalized)
         };
 
         assert_eq!(
@@ -376,13 +379,13 @@ async fn test_empty_and_edge_case_keys() -> Result<()> {
         if expected_normalized == "fallback" {
             // For fallback cases, just check that it starts with the fallback prefix
             assert!(
-                key.starts_with("thesaurus_fallback_"),
+                key.starts_with("thesaurus/fallback_"),
                 "Edge case normalization should use fallback for '{}': got '{}'",
                 input,
                 key
             );
         } else {
-            let expected_key = format!("thesaurus_{}.json", expected_normalized);
+            let expected_key = format!("thesaurus/{}/unhashed.json", expected_normalized);
             assert_eq!(
                 key, expected_key,
                 "Edge case normalization failed for '{}': got '{}', expected '{}'",

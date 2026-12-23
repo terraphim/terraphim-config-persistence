@@ -1,0 +1,37 @@
+[package]
+name = "terraphim-store-migrate"
+version = "3.1.1"
+edition = "2024"
+description = "One-shot move of a terraphim_persistence 1.x sqlite or redb store into the 3.0 plain-file store"
+license = "Apache-2.0"
+repository = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence"
+# Not published and not a release-train member: the only crate in this
+# repository that links SQLite or redb, kept out of terraphim_persistence and
+# the server (ADR-3756 revision 2, terraphim-ai#3756 comment 134090).
+publish = false
+
+[[bin]]
+name = "terraphim-store-migrate"
+path = "src/main.rs"
+
+[dependencies]
+# `bundled`: the patched SQLite 3.54.1 in libsqlite3-sys 0.39.1
+# (RUSTSEC-2026-0459), as terraphim_persistence 1.x used.
+rusqlite = { version = "0.41", features = ["bundled"] }
+redb = "4.6"
+# Reads 1.0.0 to 1.21.x redb stores (opendal 0.54, redb 2 file format):
+# a scratch copy is upgraded to the format redb 4 reads; the source is never
+# changed.
+redb2 = { package = "redb", version = "=2.6.4" }
+sha2 = "0.10"
+# 1.x compressed values over 1 MB written by its cache write-back.
+zstd = "0.13"
+serde_json = { workspace = true }
+terraphim_store = { path = "../terraphim_store", version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+terraphim_persistence = { path = "../terraphim_persistence", version = "=3.1.2" }
+terraphim_settings = { path = "../terraphim_settings", version = "=3.1.2" }

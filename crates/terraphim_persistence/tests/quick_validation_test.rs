@@ -27,7 +27,7 @@ async fn test_quick_validation_all_features() -> Result<()> {
     // Validate key generation
     let key = thesaurus.get_key();
     assert_eq!(
-        key, "thesaurus_test_engineer.json",
+        key, "thesaurus/test_engineer/unhashed.json",
         "Thesaurus key should be normalized correctly"
     );
     println!("  ✅ Key generation: 'Test Engineer' → '{}'", key);
@@ -61,7 +61,7 @@ async fn test_quick_validation_all_features() -> Result<()> {
     // Validate key generation
     let doc_key = document.get_key();
     assert_eq!(
-        doc_key, "document_test_document_id.json",
+        doc_key, "document/test_document_id.json",
         "Document key should be normalized correctly"
     );
     println!("  ✅ Key generation: 'Test Document ID' → '{}'", doc_key);
@@ -95,7 +95,7 @@ async fn test_quick_validation_all_features() -> Result<()> {
     for (input, expected) in challenging_names {
         let thes = Thesaurus::new(input.to_string());
         let key = thes.get_key();
-        let expected_key = format!("thesaurus_{}.json", expected);
+        let expected_key = format!("thesaurus/{}/unhashed.json", expected);
 
         assert_eq!(
             key, expected_key,
@@ -108,7 +108,7 @@ async fn test_quick_validation_all_features() -> Result<()> {
             ..Default::default()
         };
         let doc_key = doc.get_key();
-        let expected_doc_key = format!("document_{}.json", expected);
+        let expected_doc_key = format!("document/{}.json", expected);
 
         assert_eq!(
             doc_key, expected_doc_key,

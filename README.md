@@ -10,4 +10,5 @@ Configuration and persistence-layer crates for Terraphim AI, extracted from the
 - `terraphim_onepassword_cli` -- 1Password CLI integration
 
 Depends on terraphim-core via the Terraphim private Cargo registry (`terraphim`
-org). Published to the same registry.
+org). Published to that registry and to crates.io; see `RELEASING.md` for
+the two release channels.

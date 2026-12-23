@@ -44,9 +44,6 @@
  * ```
  */
 
-#[cfg(target_arch = "wasm32")]
-use wasm_bindgen::prelude::*;
-
 mod auth;
 mod error;
 pub mod http;
@@ -65,19 +62,6 @@ pub type Result<T> = std::result::Result<T, AtomicError>;
 // Re-export commonly used types for convenience
 pub use store::Store;
 pub use types::{Commit, CommitBuilder, Config, Resource};
-
-#[cfg(all(target_arch = "wasm32", feature = "export_store"))]
-#[wasm_bindgen]
-impl Store {
-    #[wasm_bindgen(constructor)]
-    pub fn wasm_new(server_url: &str) -> Result<Store, JsValue> {
-        let config = Config {
-            server_url: server_url.to_string(),
-            agent: None,
-        };
-        Store::new(config).map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-}
 
 #[cfg(test)]
 mod tests {

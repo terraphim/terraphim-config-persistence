@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_config"
-version = "1.20.5"
+version = "3.1.2"
 edition.workspace = true
 authors = ["Terraphim Contributors"]
 description = "Terraphim configuration"
@@ -18,22 +18,23 @@ path = "src/bin/main.rs"
 name = "terraphim-config"
 
 [dependencies]
-terraphim_rolegraph = { version = "1.0.0" }
-terraphim_types = { version = "1.0.0" }
-# `fs-traversal` is required because `lib.rs` unconditionally imports
-# `parse_markdown_directives_dir`, which `terraphim_automata >= 1.21.0` gates
-# behind this feature (Refs upstream terraphim-core#31). Without enabling it,
-# `cargo install terraphim-skills` fails with E0432:
-#   "no `parse_markdown_directives_dir` in the root ... the item is gated
-#    behind the `fs-traversal` feature"
-# See also: cto-executive-system plans/terraphim-skills-better-auth-design.md
-terraphim_automata = { version = "1.19.2", features = ["remote-loading", "fs-traversal"] }
-terraphim_persistence = { path = "../terraphim_persistence", version = "1.0.0" }
-terraphim_settings = { path = "../terraphim_settings", version = "1.0.0" }
+# Terraphim crates resolve from crates.io. New releases go to crates.io first
+# and the terraphim registry then receives the identical .crate (crates.io
+# parity, terraphim-ai#3720); some older same-version copies still differ
+# between the two. 1.20.5 mixed
+# crates.io and registry copies of terraphim_rolegraph in one graph (E0308 in
+# terraphim_middleware); with one source per Terraphim crate, consumers
+# resolve a single copy.
+terraphim_rolegraph = { version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
+# `fs-traversal`: lib.rs imports `parse_markdown_directives_dir`, which
+# terraphim_automata gates behind this feature (E0432 without it). The feature
+# first exists in 1.21.2. 2.2.3 is the terraphim-core release published to
+# both crates.io and the registry (terraphim-ai#3720).
+terraphim_automata = { version = "=3.1.2", features = ["remote-loading", "fs-traversal"] }
+terraphim_persistence = { path = "../terraphim_persistence", version = "=3.1.2" }
+terraphim_settings = { path = "../terraphim_settings", version = "=3.1.2" }
 
-opendal = { version = "0.54", features = [
-    "services-dashmap",
-] }
 tokio = { version = "1.35.1", features = [
     "full",
     "fs",
@@ -71,6 +72,11 @@ wasm-bindgen = { version = "0.2", optional = true }
 
 [features]
 default = []
+# `typescript`: derive `Tsify`, so that a host build can emit TypeScript
+# declarations for the configuration types (terraphim-ai `terraphim_server`
+# feature `schema`). It is a host-only feature: terraphim_config does not
+# build for wasm32-unknown-unknown. It depends on tokio `full`, whose `net`
+# feature pulls in mio, and mio has no wasm32-unknown-unknown support (#72).
 typescript = ["tsify", "wasm-bindgen"]
 openrouter = []
 
@@ -78,4 +84,3 @@ openrouter = []
 tempfile = { workspace = true }
 
 env_logger = "0.11"
-terraphim_test_utils = { version = "1.20.3" }

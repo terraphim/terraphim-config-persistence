@@ -52,8 +52,6 @@ pub mod project;
 /// Convenience alias for `Result<T, TerraphimConfigError>` used throughout this crate.
 pub type Result<T> = std::result::Result<T, TerraphimConfigError>;
 
-use opendal::Result as OpendalResult;
-
 type PersistenceResult<T> = std::result::Result<T, terraphim_persistence::Error>;
 
 /// Errors arising from loading, validating, or persisting Terraphim configuration.
@@ -220,7 +218,6 @@ fn default_context_window() -> Option<u64> {
 /// well as preferences for the relevance function and theme
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema, Default)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub struct Role {
     pub shortname: Option<String>,
     pub name: RoleName,
@@ -336,7 +333,6 @@ use anyhow::Context;
 /// and uses a specific indexing algorithm
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub enum ServiceType {
     /// Use ripgrep as the indexing service
     Ripgrep,
@@ -366,7 +362,6 @@ pub enum ServiceType {
 /// Each haystack is indexed using a specific service
 #[derive(Deserialize, Clone, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub struct Haystack {
     /// The location of the haystack - can be a filesystem path or URL
     pub location: String,
@@ -497,7 +492,6 @@ impl Haystack {
 /// using a specific service
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub struct KnowledgeGraph {
     /// automata path refering to the published automata and can be online url or local file with pre-build automata
     #[schemars(with = "Option<String>")]
@@ -517,7 +511,6 @@ impl KnowledgeGraph {
 /// Local knowledge-graph source: an input type paired with a filesystem path.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub struct KnowledgeGraphLocal {
     pub input_type: KnowledgeGraphInputType,
     pub path: PathBuf,
@@ -931,7 +924,6 @@ impl Default for ConfigBuilder {
 /// a desktop application, or compiled-in (WASM/library) mode.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub enum ConfigId {
     Server,
     Desktop,
@@ -943,7 +935,6 @@ pub enum ConfigId {
 /// It contains the global shortcut, roles, and the default role
 #[derive(Debug, Serialize, Deserialize, Clone, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(Tsify))]
-#[cfg_attr(feature = "typescript", tsify(into_wasm_abi, from_wasm_abi))]
 pub struct Config {
     /// Identifier for the config
     pub id: ConfigId,
@@ -1029,16 +1020,16 @@ impl Persistable for Config {
 
     // Saves to all profiles
     async fn save(&self) -> PersistenceResult<()> {
-        let _op = &self.load_config().await?.1;
+        self.storage().await?;
         let _ = self.save_to_all().await?;
         Ok(())
     }
 
     /// Load key from the fastest operator
     async fn load(&mut self) -> PersistenceResult<Self> {
-        let op = &self.load_config().await?.1;
+        let profile = self.storage().await?.fastest();
         let key = self.get_key();
-        let obj = self.load_from_operator(&key, op).await?;
+        let obj = self.load_from_profile(&key, &profile).await?;
         Ok(obj)
     }
 
@@ -1279,7 +1270,7 @@ impl ConfigState {
     }
 
     /// Insert document into all rolegraphs
-    pub async fn add_to_roles(&mut self, document: &Document) -> OpendalResult<()> {
+    pub async fn add_to_roles(&mut self, document: &Document) -> PersistenceResult<()> {
         let id = document.id.clone();
 
         for rolegraph_state in self.roles.values() {
@@ -1380,10 +1371,9 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::tempfile;
-    use terraphim_test_utils::EnvVarGuard;
 
-    #[tokio::test]
-    async fn test_write_config_to_json() {
+    #[test]
+    fn test_write_config_to_json() {
         let config = Config::empty();
         let json_str = serde_json::to_string_pretty(&config).unwrap();
 
@@ -1391,8 +1381,8 @@ mod tests {
         tempfile.write_all(json_str.as_bytes()).unwrap();
     }
 
-    #[tokio::test]
-    async fn test_get_key() {
+    #[test]
+    fn test_get_key() {
         let config = Config::empty();
         serde_json::to_string_pretty(&config).unwrap();
         assert!(config.get_key().ends_with(".json"));
@@ -1461,8 +1451,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_write_config_to_toml() {
+    #[test]
+    fn test_write_config_to_toml() {
         let config = Config::empty();
         let toml = toml::to_string_pretty(&config).unwrap();
         // Ensure that the toml is valid
@@ -1539,8 +1529,8 @@ mod tests {
         assert_eq!(config.default_role, RoleName::new("Default"));
     }
 
-    #[tokio::test]
-    async fn test_update_global_shortcut() {
+    #[test]
+    fn test_update_global_shortcut() {
         let config = ConfigBuilder::new()
             .add_role("dummy", dummy_role())
             .build()
@@ -1577,8 +1567,8 @@ mod tests {
         role
     }
 
-    #[tokio::test]
-    async fn test_add_role() {
+    #[test]
+    fn test_add_role() {
         // Create a new role by building a new config
         let config = ConfigBuilder::new()
             .add_role("Father", dummy_role())
@@ -1670,6 +1660,56 @@ mod tests {
         assert!(!toml.is_empty());
     }
 
+    /// Runs the `#[ignore]`d test `name` of this test binary in a child
+    /// process with `envs` set on the child only (`Command::env` does not touch
+    /// this process's environment), and fails unless the child test passed.
+    fn run_child_test(name: &str, envs: &[(&str, &str)]) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                name,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_TEST_MARKER, name);
+        for (key, value) in envs {
+            child.env(key, value);
+        }
+        let out = child.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "child test {name} failed:\n{text}");
+        assert!(
+            text.contains("1 passed"),
+            "child test {name} did not run:\n{text}"
+        );
+    }
+
+    /// Set by [`run_child_test`] to the child test's name; a child test refuses
+    /// to run without it, so `cargo test -- --ignored` cannot pass one vacuously.
+    const CHILD_TEST_MARKER: &str = "TERRAPHIM_CHILD_TEST";
+
+    fn require_child_of(name: &str) {
+        assert_eq!(
+            std::env::var(CHILD_TEST_MARKER).as_deref(),
+            Ok(name),
+            "{name} runs only as a child of its parent test (run_child_test)"
+        );
+    }
+
+    #[test]
+    #[ignore = "child process of test_expand_path_home"]
+    fn expand_path_uses_a_set_variable_child() {
+        require_child_of("tests::expand_path_uses_a_set_variable_child");
+        let result = expand_path("${TERRAPHIM_TEST_PATH:-${HOME}/.default}");
+        assert_eq!(result, PathBuf::from("/custom/path"));
+    }
+
     #[tokio::test]
     async fn test_expand_path_home() {
         let home = dirs::home_dir().expect("HOME should be set");
@@ -1691,11 +1731,12 @@ mod tests {
         let result = expand_path("${TERRAPHIM_DATA_PATH:-${HOME}/.terraphim}");
         assert_eq!(result, home.join(".terraphim"));
 
-        // Test when env var is set
-        let _guard = EnvVarGuard::set("TERRAPHIM_TEST_PATH", "/custom/path");
-        let result = expand_path("${TERRAPHIM_TEST_PATH:-${HOME}/.default}");
-        assert_eq!(result, PathBuf::from("/custom/path"));
-        drop(_guard);
+        // Test when env var is set: in a child process, so this process's
+        // environment is never mutated (terraphim-core #28).
+        run_child_test(
+            "tests::expand_path_uses_a_set_variable_child",
+            &[("TERRAPHIM_TEST_PATH", "/custom/path")],
+        );
 
         println!("expand_path tests passed!");
         println!("HOME = {}", home_str);
@@ -1730,14 +1771,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_load_from_json_file_not_found() {
+    #[test]
+    fn test_load_from_json_file_not_found() {
         let result = Config::load_from_json_file("/nonexistent/path/does_not_exist.json");
         assert!(result.is_err(), "Should return error for missing file");
     }
 
-    #[tokio::test]
-    async fn test_load_from_json_file_invalid_json() {
+    #[test]
+    fn test_load_from_json_file_invalid_json() {
         // Create a temp file with invalid JSON
         let mut tmpfile = tempfile().unwrap();
         tmpfile.write_all(b"this is not json").unwrap();
@@ -1750,8 +1791,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn role_llm_api_key_redacted_in_debug() {
+    #[test]
+    fn role_llm_api_key_redacted_in_debug() {
         let role = Role {
             llm_api_key: Some("super-secret-api-key-do-not-leak".to_string()),
             ..Default::default()
@@ -1767,8 +1808,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn role_none_llm_api_key_debug_shows_none() {
+    #[test]
+    fn role_none_llm_api_key_debug_shows_none() {
         let role = Role::default();
         let dbg = format!("{:?}", role);
         assert!(
@@ -1777,8 +1818,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn haystack_atomic_server_secret_redacted_in_debug() {
+    #[test]
+    fn haystack_atomic_server_secret_redacted_in_debug() {
         let mut haystack =
             Haystack::new("http://example.com".to_string(), ServiceType::Atomic, false);
         haystack.atomic_server_secret = Some("atomic-secret-do-not-leak".to_string());
@@ -1793,8 +1834,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn haystack_none_atomic_server_secret_debug_shows_none() {
+    #[test]
+    fn haystack_none_atomic_server_secret_debug_shows_none() {
         let haystack = Haystack::new(
             "http://example.com".to_string(),
             ServiceType::Ripgrep,

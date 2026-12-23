@@ -132,6 +132,17 @@ pub fn discover(start_dir: Option<&Path>) -> Result<Option<PathBuf>, ProjectDisc
         None => std::env::current_dir()?,
     };
 
+    discover_within(&start_dir, None)
+}
+
+/// Walk from `start_dir` towards the root looking for `.terraphim/`.
+///
+/// With `ceiling`, the walk checks `ceiling` itself and then stops, so nothing
+/// above it is considered. `discover` passes no ceiling and walks to the root.
+fn discover_within(
+    start_dir: &Path,
+    ceiling: Option<&Path>,
+) -> Result<Option<PathBuf>, ProjectDiscoveryError> {
     let mut current = Some(start_dir);
 
     while let Some(dir) = current {
@@ -140,7 +151,10 @@ pub fn discover(start_dir: Option<&Path>) -> Result<Option<PathBuf>, ProjectDisc
             let canonical = terraphim_dir.canonicalize()?;
             return Ok(Some(canonical));
         }
-        current = dir.parent().map(|p| p.to_path_buf());
+        if ceiling == Some(dir) {
+            break;
+        }
+        current = dir.parent();
     }
 
     Ok(None)
@@ -177,12 +191,37 @@ mod tests {
         assert_eq!(result, Some(expected));
     }
 
+    // The not-found tests bound the walk at the TempDir root: `discover` walks to `/`, and a
+    // runner's TMPDIR can sit below a directory that has its own `.terraphim` (the checkout on
+    // the old small-box runner, `~/.terraphim` on the laptop runners; config-persistence#25).
     #[test]
     fn test_discover_not_found() {
         let temp = TempDir::new().unwrap();
         let base = temp_dir_with_structure(&temp, &["src/", "src/main.rs"]);
-        let result = discover(Some(&base.join("src"))).unwrap();
+        let result = discover_within(&base.join("src"), Some(temp.path())).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_discover_within_stops_at_ceiling() {
+        let temp = TempDir::new().unwrap();
+        let base = temp_dir_with_structure(&temp, &["outer/.terraphim/", "outer/inner/src/"]);
+        let start = base.join("outer/inner/src");
+        let bounded = discover_within(&start, Some(&base.join("outer/inner"))).unwrap();
+        assert_eq!(bounded, None);
+        let unbounded = discover(Some(&start)).unwrap();
+        let expected = std::fs::canonicalize(base.join("outer/.terraphim")).unwrap();
+        assert_eq!(unbounded, Some(expected));
+    }
+
+    #[test]
+    fn test_discover_within_checks_the_ceiling_itself() {
+        let temp = TempDir::new().unwrap();
+        let base = temp_dir_with_structure(&temp, &["project/.terraphim/", "project/src/"]);
+        let result =
+            discover_within(&base.join("project/src"), Some(&base.join("project"))).unwrap();
+        let expected = std::fs::canonicalize(base.join("project/.terraphim")).unwrap();
+        assert_eq!(result, Some(expected));
     }
 
     #[test]
@@ -251,7 +290,7 @@ mod tests {
     fn test_discover_returns_none_for_missing() {
         let temp = TempDir::new().unwrap();
         let base = temp_dir_with_structure(&temp, &["src/", "src/main.rs"]);
-        let result = discover(Some(&base.join("src"))).unwrap();
+        let result = discover_within(&base.join("src"), Some(temp.path())).unwrap();
         assert!(result.is_none());
     }
 

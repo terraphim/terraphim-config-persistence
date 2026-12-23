@@ -36,15 +36,15 @@ impl Persistable for MyStruct {
 
     // saves to all profiles
     async fn save(&self) -> Result<()> {
-        let _op = &self.load_config().await?.1;
+        self.storage().await?;
         let _ = self.save_to_all().await?;
         Ok(())
     }
 
     async fn load(&mut self) -> Result<Self> {
-        let op = &self.load_config().await?.1;
+        let profile = self.storage().await?.fastest();
         let key = self.get_key();
-        let obj = self.load_from_operator(&key, op).await?;
+        let obj = self.load_from_profile(&key, &profile).await?;
         Ok(obj)
     }
 
@@ -55,7 +55,8 @@ impl Persistable for MyStruct {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
+    // An in-memory profile, so the example runs without a settings file.
+    terraphim_persistence::DeviceStorage::init_memory_only().await?;
 
     println!("🚀 Enhanced Persistence with Multi-Agent Intelligence");
     println!("====================================================");
@@ -70,11 +71,10 @@ async fn main() -> Result<()> {
         description: Some("A mysterious individual with enhanced longevity".to_string()),
         tags: Some(vec!["supernatural".to_string(), "longevity".to_string()]),
     };
-    obj.save_to_one("s3").await?;
     obj.save().await?;
     println!("saved obj: {:?} to all", obj);
-    let (_ops, fastest_op) = obj.load_config().await?;
-    println!("fastest_op: {:#?}", fastest_op);
+    let profiles: Vec<&str> = obj.storage().await?.profile_names().collect();
+    println!("profiles, fastest first: {:?}", profiles);
 
     let mut obj1 = MyStruct::new("obj".to_string());
     let key = obj.get_key();

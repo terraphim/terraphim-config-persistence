@@ -106,14 +106,14 @@ impl From<base64::DecodeError> for AtomicError {
 #[cfg(target_arch = "wasm32")]
 impl From<wasm_bindgen::JsValue> for AtomicError {
     fn from(err: wasm_bindgen::JsValue) -> Self {
-        AtomicError::Http(format!("WASM error: {:?}", err).into())
+        AtomicError::Http(format!("WASM error: {:?}", err))
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl From<std::str::Utf8Error> for AtomicError {
     fn from(err: std::str::Utf8Error) -> Self {
-        AtomicError::Http(format!("UTF8 error: {}", err).into())
+        AtomicError::Http(format!("UTF8 error: {}", err))
     }
 }
 

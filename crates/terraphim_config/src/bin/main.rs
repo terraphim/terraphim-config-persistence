@@ -39,11 +39,10 @@ async fn main() -> Result<()> {
 
     println!("key: {}", config.get_key());
     config.save().await?;
-    config.save_to_one("dashmap").await?;
 
     println!("saved obj: {:?} to all", config);
-    let (_ops, fastest_op) = config.load_config().await?;
-    println!("fastest_op: {:?}", fastest_op.info());
+    let profiles: Vec<&str> = config.storage().await?.profile_names().collect();
+    println!("profiles, fastest first: {:?}", profiles);
 
     let key = config.get_key();
     println!("key: {}", key);

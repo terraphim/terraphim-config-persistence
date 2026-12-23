@@ -3,10 +3,7 @@ api_endpoint = "${TERRAPHIM_SERVER_API_ENDPOINT:-http://localhost:8000/api}"
 initialized = "${TERRAPHIM_INITIALIZED:-false}"
 default_data_path = "${TERRAPHIM_DATA_PATH:-~/.terraphim}"
 
-[profiles.sled]
-type = "sled"
-datadir = "/tmp/opendal/sled"
-
-[profiles.dash]
-type = "dashmap"
-root = "/tmp/dashmaptest"
+# The plain-file store (ADR-3756 revision 2).
+[profiles.file]
+type = "file"
+root = "${TERRAPHIM_DATA_PATH:-~/.terraphim}/store"

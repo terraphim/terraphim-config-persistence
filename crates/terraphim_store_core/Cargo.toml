@@ -1,0 +1,28 @@
+[package]
+name = "terraphim_store_core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "no_std core of the Terraphim plain-file store: keys, file names and the checksummed record format"
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords = ["terraphim", "storage", "no-std", "checksum"]
+categories = ["no-std", "encoding"]
+
+# No dependencies: CRC-32C and FNV-1a are implemented here (ADR-3756
+# revision 2, terraphim-ai#3756 comment 134090).
+[dependencies]
+
+[features]
+default = ["alloc"]
+# Encoding (record to bytes, key to file name, file name to key) allocates.
+# Validation, decoding a record in place, CRC-32C and FNV-1a do not.
+alloc = []
+
+[lints.rust]
+# `terraphim_store_core_plant_std` is set only by scripts/no-std-check.sh to
+# prove that a std dependency fails the bare-metal build.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(terraphim_store_core_plant_std)"] }

@@ -1,15 +1,48 @@
-use crate::{Persistable, Result};
+use crate::{DataClass, Error, Persistable, Result};
 use async_trait::async_trait;
 use terraphim_types::Document;
 
+/// The content hash of a document body: the lower-case hex SHA-256 of its
+/// UTF-8 bytes (`Document::content_hash`, terraphim-ai#3756 decision Q1),
+/// computed with the store's pure-Rust, no_std SHA-256.
+pub fn content_hash(body: &str) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in terraphim_store::store_core::sha256::sha256(body.as_bytes()) {
+        // Writing into a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Whether `doc` matches the hash it was saved with. A document with no
+/// hash (written by 1.x, or never saved through persistence) cannot be
+/// checked and is accepted.
+pub fn content_hash_matches(doc: &Document) -> bool {
+    doc.content_hash
+        .as_deref()
+        .is_none_or(|hash| hash == content_hash(&doc.body))
+}
+
+/// `doc` with its content hash set from its body.
+fn hashed(doc: &Document) -> Document {
+    doc.clone().with_content_hash(content_hash(&doc.body))
+}
+
 /// Provide `Persistable` implementation for Terraphim [`Document`].
 ///
-/// Each document is stored as a single JSON file across all configured
-/// [`opendal`] profiles. The filename is derived from the `id` field and
-/// normalised to be a safe filesystem key: `document_<id>.json`.
+/// Each document is one record in every configured profile, keyed by its
+/// normalised `id`: `document/<id>.json` (`document_<id>.json` before
+/// 3.0.0). Documents are a rebuildable cache ([`DataClass::Cache`]): written
+/// without syncs, and a damaged one is evicted and reloaded from its source.
+/// Concurrent writers of one id replace the whole record, and the last write
+/// wins (ADR-3756 revision 2, decision Q1).
 ///
-/// This allows us to persist individual articles that the user edits in the
-/// desktop UI and reload them later on any device/profile.
+/// A save sets [`Document::content_hash`] from the body; a load checks it. A
+/// cached document whose body no longer matches its hash is stale or
+/// damaged: it is evicted from every profile and reported as not found, so
+/// its owner rebuilds it. If a profile cannot be evicted from, the load
+/// returns that storage error instead.
 #[async_trait]
 impl Persistable for Document {
     /// Create a new, *empty* document instance using the provided key as the
@@ -21,30 +54,53 @@ impl Persistable for Document {
         }
     }
 
+    fn data_class(&self) -> DataClass {
+        DataClass::Cache
+    }
+
     /// Save to a single profile.
     async fn save_to_one(&self, profile_name: &str) -> Result<()> {
-        self.save_to_profile(profile_name).await?;
-        Ok(())
+        hashed(self).save_to_profile(profile_name).await
     }
 
-    /// Save to *all* profiles.
+    /// Save to *all* profiles, with the content hash set.
     async fn save(&self) -> Result<()> {
-        // Persist to the fastest operator as well as all other profiles.
-        self.save_to_all().await
+        hashed(self).save_to_all().await
     }
 
-    /// Load this document (identified by `id`) from the fastest operator.
+    /// Load this document (identified by `id`) from the profiles in rank
+    /// order, and check its content hash.
     async fn load(&mut self) -> Result<Self> {
-        let op = &self.load_config().await?.1;
+        let profile = self.storage().await?.fastest();
         let key = self.get_key();
-        let obj = self.load_from_operator(&key, op).await?;
-        Ok(obj)
+        let obj = self.load_from_profile(&key, &profile).await?;
+        if content_hash_matches(&obj) {
+            return Ok(obj);
+        }
+        log::warn!(
+            "Cached document '{}' does not match its content hash; evicting it to be rebuilt",
+            obj.id
+        );
+        // Try every profile; a profile that cannot be evicted from (an
+        // unavailable store) is that error, never a miss, so the caller does
+        // not rebuild into a store it cannot write.
+        let mut eviction_error = None;
+        for (name, store, _) in self.storage().await?.profiles() {
+            if let Err(e) = store.delete(&key).await {
+                log::warn!("Could not evict '{key}' from profile '{name}': {e}");
+                eviction_error.get_or_insert(e);
+            }
+        }
+        match eviction_error {
+            Some(e) => Err(e),
+            None => Err(Error::NotFound(key)),
+        }
     }
 
-    /// Compute the storage key – `document_<normalized-id>.json`.
+    /// Compute the storage key – `document/<normalized-id>.json`.
     fn get_key(&self) -> String {
         let normalized = self.normalize_key(&self.id);
-        let key = format!("document_{}.json", normalized);
+        let key = format!("document/{}.json", normalized);
 
         log::debug!("Document key generation: id='{}' → key='{}'", self.id, key);
 
@@ -263,15 +319,15 @@ mod tests {
     #[serial]
     async fn test_document_key_normalization() -> Result<()> {
         let test_cases = vec![
-            ("simple", "document_simple.json"),
-            ("Simple Document", "document_simple_document.json"),
-            ("Document with Spaces", "document_document_with_spaces.json"),
-            ("Doc-with-Dashes_123", "document_doc_with_dashes_123.json"),
-            ("Doc@Special#Chars!", "document_doc_special_chars.json"),
-            ("UPPERCASE_DOC", "document_uppercase_doc.json"),
+            ("simple", "document/simple.json"),
+            ("Simple Document", "document/simple_document.json"),
+            ("Document with Spaces", "document/document_with_spaces.json"),
+            ("Doc-with-Dashes_123", "document/doc_with_dashes_123.json"),
+            ("Doc@Special#Chars!", "document/doc_special_chars.json"),
+            ("UPPERCASE_DOC", "document/uppercase_doc.json"),
             (
                 "http://example.com/doc",
-                "document_http_example_com_doc.json",
+                "document/http_example_com_doc.json",
             ),
         ];
 
@@ -417,94 +473,58 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "services-redb")]
+    /// Save sets the content hash; a document whose body no longer matches
+    /// it (a planted stale entry) is evicted and must be rebuilt; a document
+    /// with no hash (1.x) still loads.
     #[tokio::test]
     #[serial]
-    async fn test_document_redb_backend() -> Result<()> {
+    async fn content_hash_is_set_on_save_and_checked_on_load() -> Result<()> {
         init_test_persistence().await?;
-
-        // Create a test document
-        let test_doc = Document {
-            id: "redb-test-document".to_string(),
-            title: "ReDB Backend Test".to_string(),
-            body: "Testing ReDB backend persistence.".to_string(),
+        let doc = Document {
+            id: "hash-checked-doc".to_string(),
+            body: "original body".to_string(),
             ..Default::default()
         };
+        doc.save().await?;
+        let loaded = Document::new("hash-checked-doc".to_string()).load().await?;
+        assert_eq!(
+            loaded.content_hash.as_deref(),
+            Some(content_hash("original body").as_str())
+        );
+        assert_eq!(
+            content_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
 
-        // Try to save to ReDB backend - this might not be configured in all environments
-        match test_doc.save_to_one("redb").await {
-            Ok(()) => {
-                // Load from ReDB backend
-                let mut loaded_doc = Document::new("redb-test-document".to_string());
-                loaded_doc = loaded_doc.load().await?;
+        // Planted stale entry: the body changed, the hash did not.
+        let storage = crate::DeviceStorage::instance().await?;
+        let key = doc.get_key();
+        let mut stale = loaded.clone();
+        stale.body = "a different body".to_string();
+        storage
+            .fastest()
+            .write(&key, serde_json::to_vec(&stale)?)
+            .await?;
+        let err = Document::new("hash-checked-doc".to_string())
+            .load()
+            .await
+            .unwrap_err();
+        assert!(err.is_not_found(), "a stale document must be a miss: {err}");
+        assert!(
+            !storage.fastest().exists(&key).await?,
+            "the stale entry is evicted"
+        );
 
-                // Verify
-                assert_eq!(loaded_doc.id, test_doc.id, "ReDB document ID should match");
-                assert_eq!(
-                    loaded_doc.title, test_doc.title,
-                    "ReDB document title should match"
-                );
-                assert_eq!(
-                    loaded_doc.body, test_doc.body,
-                    "ReDB document body should match"
-                );
-            }
-            Err(e) => {
-                println!(
-                    "ReDB backend not available for document (expected in some environments): {:?}",
-                    e
-                );
-                // This is okay - not all environments may have ReDB configured
-            }
-        }
-
-        Ok(())
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    #[serial]
-    async fn test_document_sqlite_backend() -> Result<()> {
-        init_test_persistence().await?;
-
-        // Create a test document
-        let test_doc = Document {
-            id: "sqlite-test-document".to_string(),
-            title: "SQLite Backend Test".to_string(),
-            body: "Testing SQLite backend persistence.".to_string(),
-            ..Default::default()
-        };
-
-        // Try to save to SQLite backend - this might not be configured in all environments
-        match test_doc.save_to_one("sqlite").await {
-            Ok(()) => {
-                // Load from SQLite backend
-                let mut loaded_doc = Document::new("sqlite-test-document".to_string());
-                loaded_doc = loaded_doc.load().await?;
-
-                // Verify
-                assert_eq!(
-                    loaded_doc.id, test_doc.id,
-                    "SQLite document ID should match"
-                );
-                assert_eq!(
-                    loaded_doc.title, test_doc.title,
-                    "SQLite document title should match"
-                );
-                assert_eq!(
-                    loaded_doc.body, test_doc.body,
-                    "SQLite document body should match"
-                );
-            }
-            Err(e) => {
-                println!(
-                    "SQLite backend not available for document (expected in some environments): {:?}",
-                    e
-                );
-                // This is okay - not all environments may have SQLite configured
-            }
-        }
-
+        // A 1.x document, with no hash, still loads.
+        let mut old = doc.clone();
+        old.content_hash = None;
+        storage
+            .fastest()
+            .write(&key, serde_json::to_vec(&old)?)
+            .await?;
+        let loaded = Document::new("hash-checked-doc".to_string()).load().await?;
+        assert_eq!(loaded.body, "original body");
+        assert_eq!(loaded.content_hash, None);
         Ok(())
     }
 }
